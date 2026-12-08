@@ -729,6 +729,7 @@ class DirectAdbApp(tk.Tk):
                     self._set_hint(f"⚠️ Wi-Fi Direct 启动失败: {exc}")
                     self.after(0, lambda: self.var_wfd_info.set("Wi-Fi Direct: 回退至监听模式"))
 
+            last_keepalive = time.time()
             while not self._worker_stop.is_set():
                 for ip, mport, _ in self.adb.mdns_services():
                     self._handle_discovered_phone(DiscoveredPhone(ip=ip, adb_port=mport, source="mDNS无线调试"))
@@ -740,6 +741,14 @@ class DirectAdbApp(tk.Tk):
                             continue
                         if probe_tcp_port(ip, port, timeout=0.35):
                             self._handle_discovered_phone(DiscoveredPhone(ip=ip, adb_port=port, source="wifidirect-arp"))
+                now = time.time()
+                if now - last_keepalive >= 25.0:
+                    last_keepalive = now
+                    for d in list(self._devices_cache):
+                        if d.is_tcp and d.state == "device" and d.serial.startswith("192.168.137."):
+                            ip, _, pstr = d.serial.partition(":")
+                            if pstr.isdigit():
+                                probe_tcp_port(ip, int(pstr), timeout=0.25)
                 self._worker_stop.wait(2.5)
 
         self.after(0, self._reset_buttons)

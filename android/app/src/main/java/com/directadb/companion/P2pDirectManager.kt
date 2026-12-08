@@ -13,6 +13,9 @@ import android.net.wifi.p2p.WifiP2pManager
 import android.os.Build
 import android.os.Looper
 import android.util.Log
+import java.net.DatagramPacket
+import java.net.DatagramSocket
+import java.net.InetAddress
 
 /**
  * 利用手机独立 Wi-Fi P2P 副卡 (p2p0 / p2p-wlan0-0) 直连电脑并发通道。
@@ -28,6 +31,9 @@ class P2pDirectManager(
     private var registered = false
     @Volatile
     private var pendingPeerConnect = false
+    @Volatile
+    private var keepaliveRunning = false
+    private var keepaliveThread: Thread? = null
     private var pendingSsid = ""
     private var pendingPass = ""
 
@@ -80,6 +86,7 @@ class P2pDirectManager(
                         if (netInfo?.isConnected == true) {
                             queryP2pIpAndNotify()
                         } else if (!pendingPeerConnect) {
+                            stopKeepalive()
                             onState(false, "", "P2P 副卡未连接")
                         }
                     }
@@ -180,6 +187,7 @@ class P2pDirectManager(
                         Thread.sleep(700)
                         val ip = findP2pIp()
                         if (ip.isNotEmpty()) {
+                            startKeepalive(ip)
                             onState(true, ip, "📡 P2P 副卡已直连 ($ip)，主网/5G 不断网")
                             break
                         }
@@ -203,6 +211,7 @@ class P2pDirectManager(
             for (i in 1..5) {
                 val ip = findP2pIp()
                 if (ip.isNotEmpty()) {
+                    startKeepalive(ip)
                     onState(true, ip, "📡 P2P 副卡已直连 ($ip)，主网/5G 不断网")
                     return@Thread
                 }
@@ -210,6 +219,44 @@ class P2pDirectManager(
             }
             onState(true, "", "📡 P2P 副卡已连接")
         }.start()
+    }
+
+    private fun startKeepalive(localP2pIp: String) {
+        if (keepaliveRunning) return
+        keepaliveRunning = true
+        val t = Thread {
+            val payload = byteArrayOf(0x4B) // 'K'
+            var sock: DatagramSocket? = null
+            try {
+                sock = DatagramSocket(0, InetAddress.getByName(localP2pIp))
+                val target = InetAddress.getByName("192.168.137.1")
+                while (keepaliveRunning) {
+                    try {
+                        sock.send(DatagramPacket(payload, payload.size, target, 37556))
+                    } catch (_: Exception) {
+                    }
+                    for (step in 1..25) {
+                        if (!keepaliveRunning) break
+                        Thread.sleep(1000)
+                    }
+                }
+            } catch (_: Exception) {
+            } finally {
+                try {
+                    sock?.close()
+                } catch (_: Exception) {
+                }
+            }
+        }
+        t.isDaemon = true
+        keepaliveThread = t
+        t.start()
+    }
+
+    private fun stopKeepalive() {
+        keepaliveRunning = false
+        keepaliveThread?.interrupt()
+        keepaliveThread = null
     }
 
     private fun findP2pIp(): String {
@@ -225,6 +272,7 @@ class P2pDirectManager(
     @SuppressLint("MissingPermission")
     fun disconnect() {
         pendingPeerConnect = false
+        stopKeepalive()
         val mgr = manager ?: return
         val ch = channel ?: return
         try {
@@ -236,6 +284,7 @@ class P2pDirectManager(
     }
 
     fun release() {
+        stopKeepalive()
         if (registered) {
             try {
                 context.unregisterReceiver(receiver)
