@@ -1,0 +1,26 @@
+# Python
+**/__pycache__/
+*.py[cod]
+*.egg-info/
+
+# Android / Gradle
+android/.gradle/
+android/.kotlin/
+android/build/
+android/app/build/
+android/local.properties
+*.iml
+.idea/
+
+# Rust build artifacts
+pc/wfd-host/target/
+
+# Large third-party runtime binaries (keep locally in pc/bin, distribute via Releases)
+pc/bin/*.exe
+pc/bin/easytier/
+pc/bin/gnirehtet/
+
+# OS & Logs
+.DS_Store
+Thumbs.db
+*.log

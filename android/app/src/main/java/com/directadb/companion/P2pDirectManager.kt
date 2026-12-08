@@ -1,0 +1,247 @@
+package com.directadb.companion
+
+import android.annotation.SuppressLint
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.net.NetworkInfo
+import android.net.wifi.WpsInfo
+import android.net.wifi.p2p.WifiP2pConfig
+import android.net.wifi.p2p.WifiP2pDevice
+import android.net.wifi.p2p.WifiP2pManager
+import android.os.Build
+import android.os.Looper
+import android.util.Log
+
+/**
+ * 利用手机独立 Wi-Fi P2P 副卡 (p2p0 / p2p-wlan0-0) 直连电脑并发通道。
+ * 保持主网卡 wlan0 (有网 Wi-Fi) 或 5G 移动数据完全不断网，仅将 192.168.137.0/24 调试流量走副卡。
+ */
+class P2pDirectManager(
+    private val context: Context,
+    private val onState: (connected: Boolean, p2pIp: String, statusText: String) -> Unit
+) {
+    private var manager: WifiP2pManager? = null
+    private var channel: WifiP2pManager.Channel? = null
+    private var receiver: BroadcastReceiver? = null
+    private var registered = false
+    @Volatile
+    private var pendingPeerConnect = false
+    private var pendingSsid = ""
+    private var pendingPass = ""
+
+    fun init() {
+        if (manager != null) return
+        manager = context.getSystemService(Context.WIFI_P2P_SERVICE) as? WifiP2pManager
+        channel = manager?.initialize(context, Looper.getMainLooper(), null)
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun ensureReceiver() {
+        if (registered) return
+        val filter = IntentFilter().apply {
+            addAction(WifiP2pManager.WIFI_P2P_CONNECTION_CHANGED_ACTION)
+            addAction(WifiP2pManager.WIFI_P2P_STATE_CHANGED_ACTION)
+            addAction(WifiP2pManager.WIFI_P2P_PEERS_CHANGED_ACTION)
+        }
+        val rec = object : BroadcastReceiver() {
+            override fun onReceive(ctx: Context?, intent: Intent?) {
+                when (intent?.action) {
+                    WifiP2pManager.WIFI_P2P_PEERS_CHANGED_ACTION -> {
+                        if (!pendingPeerConnect) return
+                        val mgr = manager ?: return
+                        val ch = channel ?: return
+                        mgr.requestPeers(ch) { peers ->
+                            val list = peers?.deviceList ?: emptyList()
+                            for (d in list) {
+                                Log.d("P2pDirect", "Peer: name=${d.deviceName} addr=${d.deviceAddress} isGO=${d.isGroupOwner} status=${d.status}")
+                            }
+                            val target: WifiP2pDevice? = list.firstOrNull { it.isGroupOwner }
+                                ?: list.firstOrNull {
+                                    it.deviceName.contains("DESKTOP", ignoreCase = true) ||
+                                        it.deviceName.contains("DirectADB", ignoreCase = true)
+                                }
+                            if (target != null && pendingPeerConnect) {
+                                pendingPeerConnect = false
+                                val cfg = WifiP2pConfig().apply {
+                                    deviceAddress = target.deviceAddress
+                                    wps.setup = WpsInfo.PBC
+                                }
+                                Log.d("P2pDirect", "Connecting via peer discovery to ${target.deviceName} (${target.deviceAddress})")
+                                doConnect(mgr, ch, cfg, target.deviceName)
+                            }
+                        }
+                    }
+                    WifiP2pManager.WIFI_P2P_CONNECTION_CHANGED_ACTION -> {
+                        @Suppress("DEPRECATION")
+                        val netInfo = intent.getParcelableExtra<NetworkInfo>(WifiP2pManager.EXTRA_NETWORK_INFO)
+                        Log.d("P2pDirect", "CONNECTION_CHANGED isConnected=${netInfo?.isConnected}")
+                        if (netInfo?.isConnected == true) {
+                            queryP2pIpAndNotify()
+                        } else if (!pendingPeerConnect) {
+                            onState(false, "", "P2P 副卡未连接")
+                        }
+                    }
+                }
+            }
+        }
+        receiver = rec
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            context.registerReceiver(rec, filter, Context.RECEIVER_NOT_EXPORTED)
+        } else {
+            context.registerReceiver(rec, filter)
+        }
+        registered = true
+    }
+
+    @SuppressLint("MissingPermission")
+    fun connect(ssid: String, passphrase: String) {
+        init()
+        val mgr = manager
+        val ch = channel
+        if (mgr == null || ch == null) {
+            onState(false, "", "设备不支持 Wi-Fi P2P 副卡")
+            return
+        }
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            onState(false, "", "P2P 免密直连需要 Android 10 及以上系统")
+            return
+        }
+
+        ensureReceiver()
+        onState(false, "", "正在通过 P2P 副卡连接 $ssid ...")
+
+        val formattedSsid = if (ssid.startsWith("DIRECT-")) ssid else "DIRECT-P2-$ssid"
+        pendingSsid = formattedSsid
+        pendingPass = passphrase
+        pendingPeerConnect = true
+
+        // 先尝试清理可能残留的旧 P2P 组，再发起 P2P 发现 + 直连
+        mgr.removeGroup(ch, object : WifiP2pManager.ActionListener {
+            override fun onSuccess() {
+                startDiscoveryOrFallback(mgr, ch, formattedSsid, passphrase)
+            }
+            override fun onFailure(reason: Int) {
+                startDiscoveryOrFallback(mgr, ch, formattedSsid, passphrase)
+            }
+        })
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun startDiscoveryOrFallback(
+        mgr: WifiP2pManager,
+        ch: WifiP2pManager.Channel,
+        formattedSsid: String,
+        passphrase: String
+    ) {
+        mgr.discoverPeers(ch, object : WifiP2pManager.ActionListener {
+            override fun onSuccess() {
+                Log.d("P2pDirect", "discoverPeers started")
+                Thread {
+                    Thread.sleep(4500)
+                    if (pendingPeerConnect) {
+                        pendingPeerConnect = false
+                        Log.d("P2pDirect", "No P2P peer found in 4.5s, fallback to SSID+Passphrase")
+                        val config = WifiP2pConfig.Builder()
+                            .setNetworkName(formattedSsid)
+                            .setPassphrase(passphrase)
+                            .build()
+                        doConnect(mgr, ch, config, formattedSsid)
+                    }
+                }.start()
+            }
+
+            override fun onFailure(reason: Int) {
+                Log.d("P2pDirect", "discoverPeers failed reason=$reason, fallback to SSID+Passphrase")
+                pendingPeerConnect = false
+                val config = WifiP2pConfig.Builder()
+                    .setNetworkName(formattedSsid)
+                    .setPassphrase(passphrase)
+                    .build()
+                doConnect(mgr, ch, config, formattedSsid)
+            }
+        })
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun doConnect(
+        mgr: WifiP2pManager,
+        ch: WifiP2pManager.Channel,
+        config: WifiP2pConfig,
+        ssid: String
+    ) {
+        mgr.connect(ch, config, object : WifiP2pManager.ActionListener {
+            override fun onSuccess() {
+                onState(false, "", "P2P 副卡握手成功，等待分配调试 IP...")
+                // 延迟查询一次 IP，防止部分 ROM 广播延迟
+                Thread {
+                    for (i in 1..6) {
+                        Thread.sleep(700)
+                        val ip = findP2pIp()
+                        if (ip.isNotEmpty()) {
+                            onState(true, ip, "📡 P2P 副卡已直连 ($ip)，主网/5G 不断网")
+                            break
+                        }
+                    }
+                }.start()
+            }
+
+            override fun onFailure(reason: Int) {
+                val hint = when (reason) {
+                    WifiP2pManager.P2P_UNSUPPORTED -> "系统不支持 P2P"
+                    WifiP2pManager.BUSY -> "P2P 通道正忙，请稍后重试"
+                    else -> "连接失败(code=$reason)，请确认电脑已开启「Wi-Fi Direct 并发」"
+                }
+                onState(false, "", hint)
+            }
+        })
+    }
+
+    private fun queryP2pIpAndNotify() {
+        Thread {
+            for (i in 1..5) {
+                val ip = findP2pIp()
+                if (ip.isNotEmpty()) {
+                    onState(true, ip, "📡 P2P 副卡已直连 ($ip)，主网/5G 不断网")
+                    return@Thread
+                }
+                Thread.sleep(400)
+            }
+            onState(true, "", "📡 P2P 副卡已连接")
+        }.start()
+    }
+
+    private fun findP2pIp(): String {
+        val list = NetworkHelper.getLocalIpv4List()
+        for ((iface, ip) in list) {
+            if (iface.contains("p2p", ignoreCase = true) || ip.startsWith("192.168.137.")) {
+                return ip
+            }
+        }
+        return ""
+    }
+
+    @SuppressLint("MissingPermission")
+    fun disconnect() {
+        pendingPeerConnect = false
+        val mgr = manager ?: return
+        val ch = channel ?: return
+        try {
+            mgr.cancelConnect(ch, null)
+            mgr.removeGroup(ch, null)
+        } catch (_: Exception) {
+        }
+        onState(false, "", "已断开 P2P 副卡连接")
+    }
+
+    fun release() {
+        if (registered) {
+            try {
+                context.unregisterReceiver(receiver)
+            } catch (_: Exception) {
+            }
+            registered = false
+        }
+    }
+}

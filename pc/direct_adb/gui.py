@@ -1,0 +1,836 @@
+"""无线ADB 桌面端（现代卡片美化版）：一键连接 + 已连接徽章图标 + 高级控制 + 自动去重设备列表。"""
+
+from __future__ import annotations
+
+import ctypes
+import json
+import threading
+import time
+import tkinter as tk
+from pathlib import Path
+from tkinter import messagebox, ttk
+from typing import Dict, Optional
+
+from . import DEFAULT_ADB_PORT, DEFAULT_WFD_PASS, DEFAULT_WFD_SSID, __version__
+from .adb import AdbClient, AdbDevice
+from .cloud_tunnel import CloudTunnelServer, find_cloudflared_exe
+from .discovery import DiscoveredPhone, UdpBeaconListener
+from .net_share import PcNetworkSharer
+from .network import (
+    detect_hotspot_phone,
+    find_adapter_for_ip,
+    get_arp_neighbors,
+    get_network_snapshot,
+    probe_tcp_port,
+)
+from .qr_dialog import CloudTunnelQrDialog, WifiQrDialog
+from .scrcpy import find_scrcpy, launch_scrcpy
+from .usb_watcher import UsbAutoActivator
+from .vpn_route import VpnRouteManager, is_admin
+from .wifidirect import WiFiDirectHost, find_wfd_host_exe
+
+HISTORY_FILE = Path.home() / ".direct_adb_history.json"
+
+BG_CANVAS = "#F1F5F9"
+BG_CARD = "#FFFFFF"
+BORDER_COLOR = "#E2E8F0"
+TEXT_PRIMARY = "#0F172A"
+TEXT_MUTED = "#64748B"
+ACCENT_BLUE = "#0E74CC"
+ACCENT_BLUE_HOVER = "#0B5EA8"
+ACCENT_RED = "#DC2626"
+ACCENT_RED_HOVER = "#B91C1C"
+BADGE_GREEN_BG = "#DCFCE7"
+BADGE_GREEN_FG = "#15803D"
+BADGE_GRAY_BG = "#F1F5F9"
+BADGE_GRAY_FG = "#64748B"
+
+
+class DirectAdbApp(tk.Tk):
+    def __init__(self) -> None:
+        try:
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("DirectADB.WirelessADB")
+        except Exception:
+            pass
+        super().__init__()
+        self.title(f"无线ADB v{__version__}")
+        self.geometry("900x580")
+        self.minsize(820, 520)
+        self.configure(bg=BG_CANVAS)
+
+        icon_path = Path(__file__).resolve().parent.parent / "assets" / "wireless-adb.ico"
+        if icon_path.is_file():
+            try:
+                self.iconbitmap(str(icon_path))
+            except Exception:
+                pass
+
+        self.adb: Optional[AdbClient] = None
+        self.route_mgr = VpnRouteManager()
+        self.net_sharer = PcNetworkSharer(on_log=self._noop_log)
+        self.cloud_tunnel: Optional[CloudTunnelServer] = None
+        self.usb_watcher: Optional[UsbAutoActivator] = None
+        self.beacon_listener: Optional[UdpBeaconListener] = None
+        self.wfd_host: Optional[WiFiDirectHost] = None
+
+        self._running = False
+        self._worker_stop = threading.Event()
+        self._worker_thread: Optional[threading.Thread] = None
+        self._connect_lock = threading.Lock()
+        self._connected_targets: set[str] = set()
+        self._paired_targets: set[str] = set()
+        self._last_ip_attempt: Dict[str, float] = {}
+        self._devices_cache: list[AdbDevice] = []
+        self._history: Dict[str, int] = self._load_history()
+
+        self.var_mode_status = tk.StringVar(value="待机中 · 点击左侧按钮一键连接手机")
+        self.var_net_status = tk.StringVar(value="正在检测网卡...")
+        self.var_vpn_status = tk.StringVar(value="检测中...")
+        self.var_wfd_info = tk.StringVar(value="Wi-Fi Direct 并发通道: 未启动")
+        self.var_footer_hint = tk.StringVar(value="支持 Wi-Fi Direct 5GHz 并发、手机热点直连与全流量网络共享")
+
+        self.var_usb_watch = tk.BooleanVar(value=True)
+        self.var_auto_net_share = tk.BooleanVar(value=False)  # 默认关闭，避免无线动态调试端口被 VPN 踢断导致跳端口
+        self.var_vpn_protect = tk.BooleanVar(value=False)
+        self.var_reuse_wfd = tk.BooleanVar(value=True)
+        self.var_ssid = tk.StringVar(value=DEFAULT_WFD_SSID)
+        self.var_pass = tk.StringVar(value=DEFAULT_WFD_PASS)
+        self.var_port = tk.StringVar(value=str(DEFAULT_ADB_PORT))
+        self.var_manual_addr = tk.StringVar(value="")
+
+        self._build_ui()
+        self._init_adb()
+        self.after(400, self._refresh_devices_periodic)
+        self.after(300, self.refresh_network_status)
+        self.protocol("WM_DELETE_WINDOW", self._on_close)
+
+    @staticmethod
+    def _noop_log(_msg: str) -> None:
+        pass
+
+    def _set_hint(self, msg: str) -> None:
+        self.after(0, lambda: self.var_footer_hint.set(msg))
+
+    def _load_history(self) -> Dict[str, int]:
+        if HISTORY_FILE.is_file():
+            try:
+                data = json.loads(HISTORY_FILE.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    return {str(k): int(v) for k, v in data.items()}
+            except Exception:
+                pass
+        return {}
+
+    def _save_history(self, ip: str, port: int) -> None:
+        self._history[ip] = port
+        try:
+            HISTORY_FILE.write_text(json.dumps(self._history, indent=2), encoding="utf-8")
+        except Exception:
+            pass
+
+    def _make_card(self, parent: tk.Misc, title: str = "") -> tk.Frame:
+        outer = tk.Frame(parent, bg=BG_CARD, highlightthickness=1, highlightbackground=BORDER_COLOR)
+        outer.pack(fill="x", padx=16, pady=(0, 10))
+        inner = tk.Frame(outer, bg=BG_CARD, padx=16, pady=12)
+        inner.pack(fill="both", expand=True)
+        if title:
+            tk.Label(
+                inner,
+                text=title,
+                font=("Microsoft YaHei UI", 9, "bold"),
+                fg=TEXT_MUTED,
+                bg=BG_CARD,
+                anchor="w",
+            ).pack(fill="x", pady=(0, 8))
+        return inner
+
+    def _build_ui(self) -> None:
+        style = ttk.Style(self)
+        try:
+            style.theme_use("vista")
+        except Exception:
+            pass
+
+        style.configure("TFrame", background=BG_CARD)
+        style.configure("TLabel", background=BG_CARD, foreground=TEXT_PRIMARY, font=("Microsoft YaHei UI", 9))
+        style.configure("TCheckbutton", background=BG_CARD, foreground=TEXT_PRIMARY, font=("Microsoft YaHei UI", 9))
+        style.configure(
+            "Treeview",
+            font=("Microsoft YaHei UI", 9),
+            rowheight=32,
+            background=BG_CARD,
+            fieldbackground=BG_CARD,
+            borderwidth=0,
+        )
+        style.configure(
+            "Treeview.Heading",
+            font=("Microsoft YaHei UI", 9, "bold"),
+            foreground="#334155",
+            padding=(6, 6),
+        )
+        style.map("Treeview", background=[("selected", "#E0F2FE")], foreground=[("selected", "#0F172A")])
+
+        # 顶部 Hero 卡片（一键连接 + 已连接绿色徽章图标）
+        hero_outer = tk.Frame(self, bg=BG_CARD, highlightthickness=1, highlightbackground=BORDER_COLOR)
+        hero_outer.pack(fill="x", padx=16, pady=(14, 10))
+        hero = tk.Frame(hero_outer, bg=BG_CARD, padx=18, pady=14)
+        hero.pack(fill="x")
+
+        self.btn_oneclick = tk.Button(
+            hero,
+            text="⚡ 一键启动并发直连",
+            font=("Microsoft YaHei UI", 12, "bold"),
+            fg="#FFFFFF",
+            bg=ACCENT_BLUE,
+            activebackground=ACCENT_BLUE_HOVER,
+            activeforeground="#FFFFFF",
+            relief="flat",
+            cursor="hand2",
+            padx=24,
+            pady=10,
+            command=self.toggle_oneclick,
+        )
+        self.btn_oneclick.pack(side="left")
+
+        # 连接成功后显示的绿色徽章图标（未连接时隐藏）
+        self.lbl_conn_badge = tk.Label(
+            hero,
+            text="✅ 已连接",
+            font=("Microsoft YaHei UI", 10, "bold"),
+            fg=BADGE_GREEN_FG,
+            bg=BADGE_GREEN_BG,
+            padx=12,
+            pady=6,
+        )
+
+        info_box = tk.Frame(hero, bg=BG_CARD)
+        info_box.pack(side="left", fill="x", expand=True, padx=(16, 0))
+        tk.Label(
+            info_box,
+            textvariable=self.var_mode_status,
+            font=("Microsoft YaHei UI", 10, "bold"),
+            fg=TEXT_PRIMARY,
+            bg=BG_CARD,
+            anchor="w",
+        ).pack(fill="x")
+        tk.Label(
+            info_box,
+            textvariable=self.var_footer_hint,
+            font=("Microsoft YaHei UI", 8),
+            fg=TEXT_MUTED,
+            bg=BG_CARD,
+            anchor="w",
+        ).pack(fill="x", pady=(2, 0))
+
+        ttk.Button(hero, text="🔄 刷新连接状态", command=self.action_refresh_all_status).pack(side="right", padx=(10, 0))
+
+        # 卡片 1：网络与运行状态
+        net_card = self._make_card(self, "网络与运行状态")
+        net_grid = tk.Frame(net_card, bg=BG_CARD)
+        net_grid.pack(fill="x")
+        tk.Label(net_grid, textvariable=self.var_net_status, font=("Microsoft YaHei UI", 9), fg=TEXT_PRIMARY, bg=BG_CARD, anchor="w").grid(
+            row=0, column=0, sticky="w"
+        )
+        tk.Label(net_grid, textvariable=self.var_vpn_status, font=("Microsoft YaHei UI", 8), fg=TEXT_MUTED, bg=BG_CARD, anchor="w").grid(
+            row=1, column=0, sticky="w", pady=(2, 0)
+        )
+        tk.Label(net_grid, textvariable=self.var_wfd_info, font=("Microsoft YaHei UI", 9, "bold"), fg="#0B6E4F", bg=BG_CARD, anchor="w").grid(
+            row=2, column=0, sticky="w", pady=(3, 0)
+        )
+        ttk.Button(net_grid, text="🔄 刷新网络状态", command=self.refresh_network_status).grid(
+            row=0, column=1, rowspan=2, sticky="e", padx=(12, 0)
+        )
+        net_grid.columnconfigure(0, weight=1)
+
+        # 卡片 2：双模连接与高级控制
+        ctrl = self._make_card(self, "双模连接与高级控制")
+
+        row1 = tk.Frame(ctrl, bg=BG_CARD)
+        row1.pack(fill="x")
+        self.btn_auto = ttk.Button(row1, text="▶ 双模自适应", command=lambda: self.start_service("auto"))
+        self.btn_auto.pack(side="left", padx=(0, 6))
+        self.btn_direct = ttk.Button(row1, text="📡 Wi-Fi Direct 并发", command=lambda: self.start_service("direct"))
+        self.btn_direct.pack(side="left", padx=(0, 6))
+        self.btn_hotspot = ttk.Button(row1, text="📱 手机热点直连", command=lambda: self.start_service("hotspot"))
+        self.btn_hotspot.pack(side="left", padx=(0, 6))
+        self.btn_stop = ttk.Button(row1, text="■ 停止服务", command=self.stop_service, state="disabled")
+        self.btn_stop.pack(side="left", padx=(0, 14))
+
+        ttk.Checkbutton(
+            row1,
+            text="🌐 共享电脑网络 (仅建议USB/5555)",
+            variable=self.var_auto_net_share,
+            command=self._toggle_auto_net_share,
+        ).pack(side="left", padx=(0, 10))
+        ttk.Checkbutton(
+            row1,
+            text="USB 自动激活 5555",
+            variable=self.var_usb_watch,
+            command=self._toggle_usb_watch,
+        ).pack(side="left")
+
+        row2 = tk.Frame(ctrl, bg=BG_CARD)
+        row2.pack(fill="x", pady=(8, 0))
+        ttk.Label(row2, text="SSID:").pack(side="left")
+        ttk.Entry(row2, textvariable=self.var_ssid, width=21).pack(side="left", padx=(4, 10))
+        ttk.Label(row2, text="密码:").pack(side="left")
+        ttk.Entry(row2, textvariable=self.var_pass, width=13).pack(side="left", padx=(4, 10))
+        ttk.Label(row2, text="端口:").pack(side="left")
+        ttk.Entry(row2, textvariable=self.var_port, width=6).pack(side="left", padx=(4, 10))
+        ttk.Checkbutton(row2, text="复用已有虚拟网卡", variable=self.var_reuse_wfd).pack(side="left", padx=(0, 8))
+        ttk.Checkbutton(row2, text="防 VPN /32 路由", variable=self.var_vpn_protect).pack(side="left")
+
+        row3 = tk.Frame(ctrl, bg=BG_CARD)
+        row3.pack(fill="x", pady=(8, 0))
+        ttk.Label(row3, text="手动直连 (IP:端口):").pack(side="left")
+        ttk.Entry(row3, textvariable=self.var_manual_addr, width=26).pack(side="left", padx=(6, 6))
+        ttk.Button(row3, text="立即连接", command=self.action_manual_connect).pack(side="left", padx=(0, 12))
+        ttk.Button(row3, text="📷 显示扫码连接二维码", command=self.action_show_qr).pack(side="left", padx=(0, 8))
+        self.btn_cloud = tk.Button(
+            row3,
+            text="🌍 跨网隧道",
+            font=("Microsoft YaHei UI", 9, "bold"),
+            fg="#FFFFFF",
+            bg="#0F766E",
+            activebackground="#115E59",
+            activeforeground="#FFFFFF",
+            relief="flat",
+            cursor="hand2",
+            padx=12,
+            pady=3,
+            command=self.toggle_cloud_tunnel,
+        )
+        self.btn_cloud.pack(side="left")
+
+        # 卡片 3：已连接设备
+        dev_outer = tk.Frame(self, bg=BG_CARD, highlightthickness=1, highlightbackground=BORDER_COLOR)
+        dev_outer.pack(fill="both", expand=True, padx=16, pady=(0, 14))
+        dev_card = tk.Frame(dev_outer, bg=BG_CARD, padx=16, pady=12)
+        dev_card.pack(fill="both", expand=True)
+
+        tk.Label(
+            dev_card,
+            text="已连接设备",
+            font=("Microsoft YaHei UI", 9, "bold"),
+            fg=TEXT_MUTED,
+            bg=BG_CARD,
+            anchor="w",
+        ).pack(fill="x", pady=(0, 8))
+
+        cols = ("type", "serial", "model", "state")
+        self.tree = ttk.Treeview(dev_card, columns=cols, show="headings", height=5)
+        self.tree.heading("type", text="连接方式")
+        self.tree.heading("serial", text="序列号 / IP:端口")
+        self.tree.heading("model", text="设备型号")
+        self.tree.heading("state", text="状态")
+        self.tree.column("type", width=100, anchor="center")
+        self.tree.column("serial", width=240)
+        self.tree.column("model", width=220)
+        self.tree.column("state", width=180, anchor="center")
+        self.tree.pack(fill="both", expand=True)
+
+        dev_btns = tk.Frame(dev_card, bg=BG_CARD)
+        dev_btns.pack(fill="x", pady=(10, 0))
+        ttk.Button(dev_btns, text="📺 一键 scrcpy 投屏", command=self.action_scrcpy).pack(side="left", padx=(0, 6))
+        ttk.Button(dev_btns, text="⚡ 激活 tcpip 5555", command=self.action_tcpip).pack(side="left", padx=(0, 6))
+        ttk.Button(dev_btns, text="🔌 断开选中设备", command=self.action_disconnect).pack(side="left", padx=(0, 6))
+        ttk.Button(dev_btns, text="🔄 刷新设备", command=self.refresh_devices).pack(side="left")
+
+        scrcpy_ok = find_scrcpy()
+        wfd_ok = find_wfd_host_exe()
+        tk.Label(
+            dev_btns,
+            text=f"wfd-host: {'就绪' if wfd_ok else '回退PS'}  |  scrcpy: {'就绪' if scrcpy_ok else '未安装'}",
+            font=("Microsoft YaHei UI", 8),
+            fg=TEXT_MUTED,
+            bg=BG_CARD,
+        ).pack(side="right")
+
+    def _init_adb(self) -> None:
+        try:
+            self.adb = AdbClient()
+            self._toggle_usb_watch()
+        except Exception as exc:
+            self._set_hint(f"❌ 未找到 adb.exe: {exc}")
+
+    def _toggle_usb_watch(self) -> None:
+        if not self.adb:
+            return
+        if self.var_usb_watch.get():
+            if not self.usb_watcher:
+                self.usb_watcher = UsbAutoActivator(self.adb, port=self._get_port(), on_log=self._set_hint)
+            self.usb_watcher.start()
+        elif self.usb_watcher:
+            self.usb_watcher.stop()
+
+    def _toggle_auto_net_share(self) -> None:
+        if not self.adb:
+            return
+        enabled = self.var_auto_net_share.get()
+
+        def _task() -> None:
+            assert self.adb is not None
+            if enabled:
+                for d in self._devices_cache:
+                    if d.is_tcp and d.state == "device" and d.serial not in self.net_sharer.shared_serials:
+                        self.net_sharer.enable_for_device(self.adb, d.serial)
+                self._set_hint("🌐 已开启电脑全流量网络共享")
+            else:
+                for s in list(self.net_sharer.shared_serials):
+                    self.net_sharer.disable_for_device(self.adb, s)
+                self._set_hint("已关闭电脑网络共享")
+            self.refresh_devices()
+
+        threading.Thread(target=_task, daemon=True).start()
+
+    def _get_port(self) -> int:
+        try:
+            return int(self.var_port.get().strip())
+        except ValueError:
+            return DEFAULT_ADB_PORT
+
+    def _check_ip_connected(self, ip: str) -> tuple[bool, bool]:
+        for d in self._devices_cache:
+            if d.is_tcp and d.state == "device" and d.serial.startswith(f"{ip}:"):
+                return True, (d.serial in self.net_sharer.shared_serials)
+        return False, False
+
+    def refresh_network_status(self) -> None:
+        def _task() -> None:
+            snap = get_network_snapshot()
+            wlan = snap.active_wlan
+            wfd = snap.active_wifidirect
+            wlan_str = f"主 Wi-Fi: {wlan.name} ({wlan.ipv4})" if wlan else "主 Wi-Fi: 未连接"
+            wfd_str = (
+                f"   |   Wi-Fi Direct 虚拟网卡: {wfd.ipv4 or '已就绪'} ({wfd.link_speed})"
+                if wfd
+                else "   |   Wi-Fi Direct 虚拟网卡: 待启动"
+            )
+            vpn_str = (
+                "⚠️ 检测到活跃 VPN: " + ", ".join(v.description for v in snap.active_vpns)
+                if snap.active_vpns
+                else f"VPN 状态: 正常   |   管理员权限: {'是' if is_admin() else '否'}"
+            )
+            self.after(0, lambda: self.var_net_status.set(wlan_str + wfd_str))
+            self.after(0, lambda: self.var_vpn_status.set(vpn_str))
+
+        threading.Thread(target=_task, daemon=True).start()
+
+    def _deduplicate_and_clean_devices(self, devs: list[AdbDevice]) -> list[AdbDevice]:
+        assert self.adb is not None
+        cleaned: list[AdbDevice] = []
+        seen_tcp_models: dict[str, AdbDevice] = {}
+
+        def _tid(d: AdbDevice) -> int:
+            return int(d.transport_id) if d.transport_id.isdigit() else 0
+
+        for d in sorted(devs, key=_tid, reverse=True):
+            if d.is_tcp and d.state == "offline":
+                self.adb.disconnect(d.serial)
+                self._connected_targets.discard(d.serial)
+                continue
+            if d.is_tcp and d.state == "device" and d.model:
+                if d.model in seen_tcp_models:
+                    self.adb.disconnect(d.serial)
+                    self._connected_targets.discard(d.serial)
+                    continue
+                seen_tcp_models[d.model] = d
+            cleaned.append(d)
+
+        if self.var_auto_net_share.get():
+            for d in cleaned:
+                if d.is_tcp and d.state == "device":
+                    if d.serial not in self.net_sharer.shared_serials:
+                        ok, msg = self.net_sharer.enable_for_device(self.adb, d.serial)
+                        if ok:
+                            self._set_hint(f"🌐 {msg}")
+                    else:
+                        # 无线闪断重连后自动无感补建 adb reverse tcp:31416，防止 gnirehtet 假死断网
+                        self.net_sharer.ensure_tunnel_alive(self.adb, d.serial)
+
+        return cleaned
+
+    def refresh_devices(self) -> None:
+        if not self.adb:
+            return
+
+        def _task() -> None:
+            raw_devs = self.adb.list_devices()
+            devs = self._deduplicate_and_clean_devices(raw_devs)
+            self.after(0, lambda: self._render_devices(devs))
+
+        threading.Thread(target=_task, daemon=True).start()
+
+    def _refresh_devices_periodic(self) -> None:
+        self.refresh_devices()
+        self.after(2500, self._refresh_devices_periodic)
+
+    def _render_devices(self, devs: list[AdbDevice]) -> None:
+        selected = self.tree.selection()
+        selected_serial = self.tree.item(selected[0], "values")[1] if selected else None
+
+        self._devices_cache = devs
+        for item in self.tree.get_children():
+            self.tree.delete(item)
+
+        online_count = 0
+        state_map = {"device": "✅ 已连接", "offline": "❌ 已断开", "unauthorized": "⚠️ 待授权"}
+        for d in devs:
+            kind = "无线 TCP" if d.is_tcp else "USB 有线"
+            if d.state == "device":
+                online_count += 1
+            display_state = state_map.get(d.state, f"❌ {d.state}")
+            if d.serial in self.net_sharer.shared_serials and d.state == "device":
+                display_state = "✅ 已连接 · 🌐共享中"
+            iid = self.tree.insert("", "end", values=(kind, d.serial, d.model or "-", display_state))
+            if selected_serial and d.serial == selected_serial:
+                self.tree.selection_set(iid)
+
+        # 连接上后在一键连接按钮旁显示醒目的绿色「✅ 已连接」徽章图标
+        if online_count > 0:
+            self.lbl_conn_badge.configure(text=f"✅ 已连接 ({online_count}台)")
+            if not self.lbl_conn_badge.winfo_ismapped():
+                self.lbl_conn_badge.pack(side="left", padx=(10, 0), after=self.btn_oneclick)
+            self.var_mode_status.set(f"当前已连接 {online_count} 台手机，调试通道稳定在线")
+        else:
+            if self.lbl_conn_badge.winfo_ismapped():
+                self.lbl_conn_badge.pack_forget()
+            if self._running:
+                self.var_mode_status.set("🔍 正在自动搜寻手机（当前 0 台在线）...")
+            else:
+                self.var_mode_status.set("待机中 · 点击左侧按钮一键连接手机")
+
+    def _get_selected_device(self) -> Optional[AdbDevice]:
+        sel = self.tree.selection()
+        if not sel:
+            if len(self._devices_cache) == 1:
+                return self._devices_cache[0]
+            messagebox.showinfo("提示", "请先在列表中选中一台设备。")
+            return None
+        serial = self.tree.item(sel[0], "values")[1]
+        for d in self._devices_cache:
+            if d.serial == serial:
+                return d
+        return None
+
+    def action_refresh_all_status(self) -> None:
+        """一键刷新全部连接状态：重检网卡、重连已映射的跨网隧道端口、刷新设备列表。"""
+        self._set_hint("🔄 正在刷新连接状态...")
+        self.refresh_network_status()
+
+        def _task() -> None:
+            if self.adb and self.cloud_tunnel and self.cloud_tunnel.is_running():
+                with self.cloud_tunnel._sessions_lock:
+                    ports = list(self.cloud_tunnel._sessions.keys())
+                for p in ports:
+                    if not self.adb.is_connected("127.0.0.1", p):
+                        self.adb.connect("127.0.0.1", p)
+            self.refresh_devices()
+            self._set_hint("✅ 连接状态已刷新")
+
+        threading.Thread(target=_task, daemon=True).start()
+
+    def action_show_qr(self, ssid: Optional[str] = None, password: Optional[str] = None, note: str = "") -> None:
+        s = (ssid or self.var_ssid.get()).strip() or DEFAULT_WFD_SSID
+        p = (password or self.var_pass.get()).strip() or DEFAULT_WFD_PASS
+        if not s.startswith("DIRECT-"):
+            s = f"DIRECT-DA-{s}"
+        try:
+            WifiQrDialog(self, ssid=s, password=p, note=note)
+        except Exception as exc:
+            messagebox.showerror("二维码生成失败", str(exc))
+
+    def action_scrcpy(self) -> None:
+        dev = self._get_selected_device()
+        if not dev:
+            return
+        ok, msg = launch_scrcpy(dev.serial, title=dev.model or dev.serial)
+        self._set_hint(msg)
+        if not ok:
+            messagebox.showwarning("未找到 scrcpy", msg)
+
+    def action_tcpip(self) -> None:
+        dev = self._get_selected_device()
+        if not dev or not self.adb:
+            return
+        port = self._get_port()
+
+        def _task() -> None:
+            ok, msg = self.adb.enable_tcpip(dev.serial, port)
+            self._set_hint(f"{'✅ ' if ok else '❌ '}{dev.serial} -> tcpip {port}: {msg}")
+
+        threading.Thread(target=_task, daemon=True).start()
+
+    def action_disconnect(self) -> None:
+        dev = self._get_selected_device()
+        if not dev or not self.adb:
+            return
+        if not dev.is_tcp:
+            messagebox.showinfo("提示", "USB 设备直接拔线即可。")
+            return
+
+        def _task() -> None:
+            if dev.serial in self.net_sharer.shared_serials:
+                self.net_sharer.disable_for_device(self.adb, dev.serial)
+            self.adb.disconnect(dev.serial)
+            self._connected_targets.discard(dev.serial)
+            self._set_hint(f"已断开 {dev.serial}")
+            self.refresh_devices()
+
+        threading.Thread(target=_task, daemon=True).start()
+
+    def action_manual_connect(self) -> None:
+        raw = self.var_manual_addr.get().strip().replace("：", ":")
+        if not raw:
+            return
+        if ":" in raw:
+            ip, p_str = raw.rsplit(":", 1)
+            port = int(p_str) if p_str.isdigit() else self._get_port()
+        else:
+            ip, port = raw, self._get_port()
+        threading.Thread(
+            target=self._handle_discovered_phone,
+            args=(DiscoveredPhone(ip=ip, adb_port=port, source="手动直连"),),
+            daemon=True,
+        ).start()
+
+    def _handle_discovered_phone(self, phone: DiscoveredPhone) -> None:
+        if not self.adb:
+            return
+        target = f"{phone.ip}:{phone.adb_port}"
+        with self._connect_lock:
+            for d in self._devices_cache:
+                if d.is_tcp and d.state == "device" and d.serial.startswith(f"{phone.ip}:"):
+                    return
+
+            now = time.time()
+            if phone.source != "手动直连":
+                if now - self._last_ip_attempt.get(phone.ip, 0.0) < 15.0:
+                    return
+            self._last_ip_attempt[phone.ip] = now
+
+            if phone.pair_port and phone.pair_code:
+                pair_key = f"{phone.ip}:{phone.pair_port}:{phone.pair_code}"
+                if pair_key not in self._paired_targets:
+                    ok, _ = self.adb.pair(phone.ip, phone.pair_port, phone.pair_code)
+                    if ok:
+                        self._paired_targets.add(pair_key)
+
+            if self.var_vpn_protect.get():
+                snap = get_network_snapshot()
+                adapter = find_adapter_for_ip(snap, phone.ip)
+                if adapter:
+                    self.route_mgr.ensure_direct_route(phone.ip, adapter.if_index)
+
+            ok, _ = self.adb.connect(phone.ip, phone.adb_port)
+            if ok:
+                self._connected_targets.add(target)
+                self._save_history(phone.ip, phone.adb_port)
+                if self.var_auto_net_share.get():
+                    self.net_sharer.enable_for_device(self.adb, target)
+                self._set_hint(f"✅ 已连接 {phone.model or target}")
+                self.refresh_devices()
+
+    def toggle_oneclick(self) -> None:
+        if self._running:
+            self.stop_service()
+        else:
+            self.start_service("direct")
+
+    def start_service(self, mode: str) -> None:
+        if self._worker_thread and self._worker_thread.is_alive():
+            return
+        if not self.adb:
+            messagebox.showerror("错误", "未找到 adb.exe，无法启动服务。")
+            return
+
+        self._running = True
+        self._worker_stop.clear()
+        for b in (self.btn_auto, self.btn_direct, self.btn_hotspot):
+            b.configure(state="disabled")
+        self.btn_stop.configure(state="normal")
+        self.btn_oneclick.configure(text="■ 停止连接", bg=ACCENT_RED, activebackground=ACCENT_RED_HOVER)
+
+        self.beacon_listener = UdpBeaconListener(
+            on_discovered=self._handle_discovered_phone,
+            is_ip_connected=self._check_ip_connected,
+            on_log=self._noop_log,
+        )
+        self.beacon_listener.start()
+
+        self._worker_thread = threading.Thread(target=self._run_worker, args=(mode,), daemon=True)
+        self._worker_thread.start()
+
+    def _run_worker(self, mode: str) -> None:
+        assert self.adb is not None
+        port = self._get_port()
+        snap = get_network_snapshot()
+
+        if mode == "oneclick":
+            self._set_hint("正在自动监听手机信标 + mDNS 无线调试 + 热点/并发网卡（不改电脑网络）")
+            for ip, hport in list(self._history.items()):
+                if self._worker_stop.is_set():
+                    break
+                if probe_tcp_port(ip, hport, timeout=0.3):
+                    self._handle_discovered_phone(DiscoveredPhone(ip=ip, adb_port=hport, source="历史记忆"))
+
+            while not self._worker_stop.is_set():
+                for ip, mport, _ in self.adb.mdns_services():
+                    if self._worker_stop.is_set():
+                        break
+                    self._handle_discovered_phone(DiscoveredPhone(ip=ip, adb_port=mport, source="mDNS无线调试"))
+
+                cur = get_network_snapshot()
+                det = detect_hotspot_phone(cur, adb_port=port)
+                if det and det[2]:
+                    self._handle_discovered_phone(DiscoveredPhone(ip=det[1], adb_port=port, source="热点直连"))
+
+                wfd = cur.active_wifidirect
+                if wfd and wfd.if_index:
+                    for ip in get_arp_neighbors(wfd.if_index):
+                        if ip == wfd.ipv4 or self._worker_stop.is_set():
+                            continue
+                        if probe_tcp_port(ip, port, timeout=0.3):
+                            self._handle_discovered_phone(DiscoveredPhone(ip=ip, adb_port=port, source="并发直连"))
+                        hp = self._history.get(ip)
+                        if hp and hp != port and probe_tcp_port(ip, hp, timeout=0.25):
+                            self._handle_discovered_phone(DiscoveredPhone(ip=ip, adb_port=hp, source="并发直连"))
+                self._worker_stop.wait(2.0)
+
+            self.after(0, self._reset_buttons)
+            return
+
+        actual_mode = ("hotspot" if detect_hotspot_phone(snap, adb_port=port) else "direct") if mode == "auto" else mode
+
+        if actual_mode == "hotspot":
+            self.after(0, lambda: self.var_wfd_info.set("Wi-Fi Direct: 已跳过（手机热点直连模式）"))
+            while not self._worker_stop.is_set():
+                cur = get_network_snapshot()
+                det = detect_hotspot_phone(cur, adb_port=port)
+                if det and det[2]:
+                    self._handle_discovered_phone(DiscoveredPhone(ip=det[1], adb_port=port, source="hotspot"))
+                for ip, mport, _ in self.adb.mdns_services():
+                    self._handle_discovered_phone(DiscoveredPhone(ip=ip, adb_port=mport, source="mDNS无线调试"))
+                self._worker_stop.wait(2.5)
+        else:
+            existing_wfd = snap.active_wifidirect
+            if self.var_reuse_wfd.get() and existing_wfd and existing_wfd.ipv4:
+                self.after(0, lambda: self.var_wfd_info.set(f"Wi-Fi Direct: 复用现有通道 {existing_wfd.ipv4}"))
+            else:
+                self.wfd_host = WiFiDirectHost(
+                    ssid=self.var_ssid.get().strip() or DEFAULT_WFD_SSID,
+                    password=self.var_pass.get().strip() or DEFAULT_WFD_PASS,
+                )
+                try:
+                    info = self.wfd_host.start()
+                    self.after(0, lambda: self.var_wfd_info.set(f"Wi-Fi Direct 已就绪 | SSID: {info.ssid} | 密码: {info.password}"))
+                    self._set_hint("📡 Wi-Fi Direct 并发通道已就绪，手机可直接点击「P2P 副卡直连电脑」")
+                except Exception as exc:
+                    self._set_hint(f"⚠️ Wi-Fi Direct 启动失败: {exc}")
+                    self.after(0, lambda: self.var_wfd_info.set("Wi-Fi Direct: 回退至监听模式"))
+
+            while not self._worker_stop.is_set():
+                for ip, mport, _ in self.adb.mdns_services():
+                    self._handle_discovered_phone(DiscoveredPhone(ip=ip, adb_port=mport, source="mDNS无线调试"))
+                cur = get_network_snapshot()
+                wfd = cur.active_wifidirect
+                if wfd and wfd.if_index:
+                    for ip in get_arp_neighbors(wfd.if_index):
+                        if ip == wfd.ipv4:
+                            continue
+                        if probe_tcp_port(ip, port, timeout=0.35):
+                            self._handle_discovered_phone(DiscoveredPhone(ip=ip, adb_port=port, source="wifidirect-arp"))
+                self._worker_stop.wait(2.5)
+
+        self.after(0, self._reset_buttons)
+
+    def _reset_buttons(self) -> None:
+        self._running = False
+        for b in (self.btn_auto, self.btn_direct, self.btn_hotspot):
+            b.configure(state="normal")
+        self.btn_stop.configure(state="disabled")
+        self.btn_oneclick.configure(text="⚡ 一键启动并发直连", bg=ACCENT_BLUE, activebackground=ACCENT_BLUE_HOVER)
+
+    def stop_service(self) -> None:
+        self._running = False
+        self._worker_stop.set()
+        if self.beacon_listener:
+            self.beacon_listener.stop()
+            self.beacon_listener = None
+        if self.wfd_host:
+            self.wfd_host.stop()
+            self.wfd_host = None
+        self.route_mgr.cleanup_all()
+        self.var_wfd_info.set("Wi-Fi Direct 并发通道: 已停止")
+        self._reset_buttons()
+        self._set_hint("服务已停止")
+
+    def toggle_cloud_tunnel(self) -> None:
+        if self.cloud_tunnel and self.cloud_tunnel.is_running():
+            self.cloud_tunnel.stop()
+            self.cloud_tunnel = None
+            self.btn_cloud.configure(text="🌍 跨网隧道", bg="#0F766E", activebackground="#115E59")
+            self._set_hint("已关闭跨网加密隧道")
+            return
+
+        if not self.adb:
+            messagebox.showerror("错误", "未找到 adb.exe。")
+            return
+        if not find_cloudflared_exe():
+            messagebox.showwarning("缺少组件", "未找到 D:\\DirectADB\\bin\\cloudflared.exe。")
+            return
+
+        self.btn_cloud.configure(text="⏳ 正在建立隧道...", state="disabled")
+        self._set_hint("正在通过 Cloudflare 建立 443 加密跨网隧道（免注册、不改电脑网络）...")
+
+        def _on_phone_ready(local_port: int, model: str) -> None:
+            if not self.adb:
+                return
+            ok, _ = self.adb.connect("127.0.0.1", local_port)
+            if ok:
+                self._set_hint(f"🌍 跨网手机已上线: {model} (127.0.0.1:{local_port})")
+                self.refresh_devices()
+
+        def _on_phone_closed(local_port: int, model: str) -> None:
+            if self.adb:
+                self.adb.disconnect(f"127.0.0.1:{local_port}")
+            self._set_hint(f"跨网手机已断开: {model}")
+            self.refresh_devices()
+
+        def _start_task() -> None:
+            srv = CloudTunnelServer(
+                on_phone_ready=_on_phone_ready,
+                on_phone_closed=_on_phone_closed,
+                on_log=self._set_hint,
+            )
+            try:
+                info = srv.start(timeout=25.0)
+                self.cloud_tunnel = srv
+                self.after(0, lambda: self.btn_cloud.configure(
+                    text="■ 关闭跨网隧道", bg=ACCENT_RED, activebackground=ACCENT_RED_HOVER, state="normal"
+                ))
+                self.after(0, lambda: self._set_hint(f"🌍 跨网加密隧道已就绪: {info.wss_url}"))
+                self.after(0, lambda: CloudTunnelQrDialog(self, info.wss_url))
+            except Exception as exc:
+                self.after(0, lambda: self.btn_cloud.configure(
+                    text="🌍 跨网隧道", bg="#0F766E", activebackground="#115E59", state="normal"
+                ))
+                self.after(0, lambda: messagebox.showerror("跨网隧道启动失败", str(exc)))
+
+        threading.Thread(target=_start_task, daemon=True).start()
+
+    def _on_close(self) -> None:
+        if self.cloud_tunnel:
+            self.cloud_tunnel.stop()
+            self.cloud_tunnel = None
+        self.net_sharer.shutdown_all(self.adb)
+        self.stop_service()
+        if self.usb_watcher:
+            self.usb_watcher.stop()
+        self.destroy()
+
+
+def run_gui() -> int:
+    app = DirectAdbApp()
+    app.mainloop()
+    return 0

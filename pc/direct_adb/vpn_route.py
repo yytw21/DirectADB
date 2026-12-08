@@ -1,0 +1,134 @@
+"""针对全局虚拟网卡 VPN（如 Anchorfree HSS / Wintun 等）的 /32 最高优先级直连路由保护。"""
+
+from __future__ import annotations
+
+import atexit
+import ctypes
+import json
+import subprocess
+from pathlib import Path
+from typing import Dict, Tuple
+
+STATE_FILE = Path.home() / ".direct_adb_routes.json"
+
+
+def is_admin() -> bool:
+    try:
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except Exception:
+        return False
+
+
+class VpnRouteManager:
+    def __init__(self) -> None:
+        self._managed_routes: Dict[str, int] = {}
+        self._load_state()
+        atexit.register(self.cleanup_all)
+
+    def _load_state(self) -> None:
+        if STATE_FILE.is_file():
+            try:
+                data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    self._managed_routes = {str(k): int(v) for k, v in data.items()}
+            except Exception:
+                self._managed_routes = {}
+
+    def _save_state(self) -> None:
+        try:
+            if self._managed_routes:
+                STATE_FILE.write_text(
+                    json.dumps(self._managed_routes, indent=2),
+                    encoding="utf-8",
+                )
+            elif STATE_FILE.is_file():
+                STATE_FILE.unlink()
+        except Exception:
+            pass
+
+    @staticmethod
+    def build_manual_command(target_ip: str, if_index: int) -> str:
+        return f"route add {target_ip} mask 255.255.255.255 0.0.0.0 metric 1 if {if_index}"
+
+    def ensure_direct_route(self, target_ip: str, if_index: int) -> Tuple[bool, str]:
+        """
+        为单一手机 IP 添加最高优先级 /32 On-Link 直连路由，绕过全局 VPN 虚拟网卡。
+        """
+        if not if_index:
+            return False, "未找到有效的直连网卡 InterfaceIndex，跳过路由注入。"
+
+        if self._managed_routes.get(target_ip) == if_index:
+            return True, f"已存在 {target_ip}/32 -> if {if_index} 直连路由保护。"
+
+        if not is_admin():
+            cmd = self.build_manual_command(target_ip, if_index)
+            return (
+                False,
+                "当前非管理员权限，无法自动写入 /32 防 VPN 路由。"
+                f"若开启全局 VPN 时出现断连，请用管理员终端运行:\n  {cmd}",
+            )
+
+        # 先尝试清理可能存在的旧 /32 路由
+        self.remove_route(target_ip)
+
+        # 使用 PowerShell New-NetRoute 添加 ActiveStore 临时路由（重启自动失效，最干净）
+        ps = (
+            f"New-NetRoute -DestinationPrefix '{target_ip}/32' "
+            f"-InterfaceIndex {if_index} -NextHop '0.0.0.0' "
+            f"-RouteMetric 1 -PolicyStore ActiveStore -ErrorAction Stop | Out-Null"
+        )
+        proc = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-Command", ps],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        if proc.returncode == 0:
+            self._managed_routes[target_ip] = if_index
+            self._save_state()
+            return True, f"已添加 /32 防 VPN 直连路由: {target_ip}/32 -> 接口 #{if_index} (metric=1)"
+
+        # 回退使用传统 route.exe
+        fb = subprocess.run(
+            ["route", "add", target_ip, "mask", "255.255.255.255", "0.0.0.0", "metric", "1", "if", str(if_index)],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        if fb.returncode == 0:
+            self._managed_routes[target_ip] = if_index
+            self._save_state()
+            return True, f"已通过 route.exe 添加 /32 直连路由: {target_ip}/32 -> 接口 #{if_index}"
+
+        err = proc.stderr.strip() or fb.stderr.strip() or fb.stdout.strip()
+        return False, f"添加 /32 路由失败: {err}"
+
+    def remove_route(self, target_ip: str) -> bool:
+        if not is_admin():
+            return False
+        ps = (
+            f"Remove-NetRoute -DestinationPrefix '{target_ip}/32' "
+            "-Confirm:$false -ErrorAction SilentlyContinue"
+        )
+        subprocess.run(
+            ["powershell.exe", "-NoProfile", "-Command", ps],
+            capture_output=True,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        if target_ip in self._managed_routes:
+            self._managed_routes.pop(target_ip, None)
+            self._save_state()
+        return True
+
+    def cleanup_all(self) -> int:
+        if not self._managed_routes or not is_admin():
+            return 0
+        count = 0
+        for ip in list(self._managed_routes.keys()):
+            if self.remove_route(ip):
+                count += 1
+        return count
