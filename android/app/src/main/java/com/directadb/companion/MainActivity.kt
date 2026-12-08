@@ -100,7 +100,7 @@ class MainActivity : Activity() {
 
         p2pManager = P2pDirectManager(this) { connected, ip, statusText ->
             p2pConnected = connected
-            if (!connected && !statusText.startsWith("正在") && !statusText.contains("握手成功")) {
+            if (!connected && !statusText.startsWith("正在") && !statusText.contains("握手成功") && !statusText.contains("自动重连")) {
                 p2pActive = false
             }
             uiHandler.post {

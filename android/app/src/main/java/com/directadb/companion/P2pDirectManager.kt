@@ -11,6 +11,7 @@ import android.net.wifi.p2p.WifiP2pConfig
 import android.net.wifi.p2p.WifiP2pDevice
 import android.net.wifi.p2p.WifiP2pManager
 import android.os.Build
+import android.os.Handler
 import android.os.Looper
 import android.util.Log
 import java.net.DatagramPacket
@@ -29,8 +30,16 @@ class P2pDirectManager(
     private var channel: WifiP2pManager.Channel? = null
     private var receiver: BroadcastReceiver? = null
     private var registered = false
+    private val mainHandler = Handler(Looper.getMainLooper())
     @Volatile
     private var pendingPeerConnect = false
+    @Volatile
+    private var userDisconnected = false
+    @Volatile
+    private var wasConnected = false
+    @Volatile
+    private var reconnectScheduled = false
+    private var reconnectAttempts = 0
     @Volatile
     private var keepaliveRunning = false
     private var keepaliveThread: Thread? = null
@@ -84,10 +93,17 @@ class P2pDirectManager(
                         val netInfo = intent.getParcelableExtra<NetworkInfo>(WifiP2pManager.EXTRA_NETWORK_INFO)
                         Log.d("P2pDirect", "CONNECTION_CHANGED isConnected=${netInfo?.isConnected}")
                         if (netInfo?.isConnected == true) {
+                            wasConnected = true
+                            reconnectAttempts = 0
+                            reconnectScheduled = false
                             queryP2pIpAndNotify()
                         } else if (!pendingPeerConnect) {
                             stopKeepalive()
-                            onState(false, "", "P2P 副卡未连接")
+                            if (wasConnected && !userDisconnected && pendingSsid.isNotEmpty() && reconnectAttempts < 6) {
+                                scheduleAutoReconnect()
+                            } else {
+                                onState(false, "", "P2P 副卡未连接")
+                            }
                         }
                     }
                 }
@@ -104,6 +120,16 @@ class P2pDirectManager(
 
     @SuppressLint("MissingPermission")
     fun connect(ssid: String, passphrase: String) {
+        userDisconnected = false
+        wasConnected = false
+        reconnectAttempts = 0
+        reconnectScheduled = false
+        mainHandler.removeCallbacksAndMessages(null)
+        connectInternal(ssid, passphrase, isAutoReconnect = false)
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun connectInternal(ssid: String, passphrase: String, isAutoReconnect: Boolean) {
         init()
         val mgr = manager
         val ch = channel
@@ -117,7 +143,11 @@ class P2pDirectManager(
         }
 
         ensureReceiver()
-        onState(false, "", "正在通过 P2P 副卡连接 $ssid ...")
+        if (isAutoReconnect) {
+            onState(false, "", "P2P 副卡断开，正在自动重连 ($reconnectAttempts/6)...")
+        } else {
+            onState(false, "", "正在通过 P2P 副卡连接 $ssid ...")
+        }
 
         val formattedSsid = if (ssid.startsWith("DIRECT-")) ssid else "DIRECT-P2-$ssid"
         pendingSsid = formattedSsid
@@ -133,6 +163,20 @@ class P2pDirectManager(
                 startDiscoveryOrFallback(mgr, ch, formattedSsid, passphrase)
             }
         })
+    }
+
+    private fun scheduleAutoReconnect() {
+        if (reconnectScheduled || userDisconnected) return
+        reconnectScheduled = true
+        reconnectAttempts += 1
+        onState(false, "", "P2P 副卡断开，2.5 秒后自动重连 ($reconnectAttempts/6)...")
+        mainHandler.postDelayed({
+            reconnectScheduled = false
+            if (!userDisconnected && pendingSsid.isNotEmpty()) {
+                Log.d("P2pDirect", "Auto-reconnecting attempt $reconnectAttempts to $pendingSsid")
+                connectInternal(pendingSsid, pendingPass, isAutoReconnect = true)
+            }
+        }, 2500L)
     }
 
     @SuppressLint("MissingPermission")
@@ -271,6 +315,10 @@ class P2pDirectManager(
 
     @SuppressLint("MissingPermission")
     fun disconnect() {
+        userDisconnected = true
+        wasConnected = false
+        reconnectScheduled = false
+        mainHandler.removeCallbacksAndMessages(null)
         pendingPeerConnect = false
         stopKeepalive()
         val mgr = manager ?: return

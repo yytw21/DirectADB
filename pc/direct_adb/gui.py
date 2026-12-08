@@ -92,7 +92,7 @@ class DirectAdbApp(tk.Tk):
         self.var_usb_watch = tk.BooleanVar(value=True)
         self.var_auto_net_share = tk.BooleanVar(value=False)  # 默认关闭，避免无线动态调试端口被 VPN 踢断导致跳端口
         self.var_vpn_protect = tk.BooleanVar(value=False)
-        self.var_reuse_wfd = tk.BooleanVar(value=True)
+        self.var_reuse_wfd = tk.BooleanVar(value=False)  # 默认始终由 wfd-host.exe 保活 Wi-Fi Direct 监听，避免复用旧会话掉线
         self.var_ssid = tk.StringVar(value=DEFAULT_WFD_SSID)
         self.var_pass = tk.StringVar(value=DEFAULT_WFD_PASS)
         self.var_port = tk.StringVar(value=str(DEFAULT_ADB_PORT))
