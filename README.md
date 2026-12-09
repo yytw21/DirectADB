@@ -1,85 +1,111 @@
-# DirectADB — 双模自适应无线 ADB 调试工具 (Wi-Fi Direct 并发 + 手机热点直连)
+# DirectADB (无线ADB) — 手机 P2P 副卡分流 · 不断原网/5G 的无线 ADB 工具
 
-> 专为「电脑无法开传统热点、手机与电脑不在同一局域网、且本机可能开启全局 VPN」场景打造的高速无线 ADB 调试工具（270+ Mbps，无需蓝牙降速）。
+> **Wireless ADB over Wi-Fi Direct (`p2p0` dual-NIC split) on Windows & Android — debug wirelessly without disconnecting your phone's primary Wi-Fi or 5G!**
+
+[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](./LICENSE)
+[![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11%20%2B%20Android%2010%2B-blue.svg)]()
+
+---
+
+## 为什么做 DirectADB？（与同类工具的区别）
+
+日常用传统无线 ADB 时，经常会遇到几个痛点：
+1. **电脑和手机不在同一局域网**（例如公司内网隔离、校园网 AP 隔离、电脑插网线而手机用 5G），普通无线 ADB 直接连不上。
+2. **用手机主网卡 `wlan0` 连电脑热点会顶掉原网**：一旦连上电脑开的 `DIRECT-` / 移动热点，手机原本有网的 Wi-Fi 就会断开。
+3. **电脑开了全局 VPN / 代理（TUN 模式）**：无线 ADB 流量容易被 VPN 路由劫持，连上就断或直接超时。
+
+**DirectADB v0.4.0 的核心方案：手机双网卡分流（`p2p0` + `wlan0`/5G）**
+- **Android 端**（`P2pDirectManager.kt`）调用手机独立的 **`p2p0`（`p2p-wlan0-0`）副卡**直连电脑并发通道（`192.168.137.0/24`），**完全不动手机主 Wi-Fi（`wlan0`）或 5G 移动数据**，做到「手机满血上网 + 无线 ADB 不断连」。
+- **PC 端**（Rust 原生 `wfd-host.exe` + Python Tkinter GUI）基于 Windows WinRT `WiFiDirectAdvertisementPublisher` + `WiFiDirectConnectionListener` 拉起 5GHz Wi-Fi Direct 并发通道，同样**不断电脑当前 Wi-Fi**。
+- **内置配套能力**：支持 Android 11+ 免 USB 无线配对、USB 插入自动激活 `tcpip 5555`、VPN `/32` 静态直连路由保护、Cloudflare 跨网加密隧道（远程 5G 调试）以及一键 `scrcpy` 投屏。
+
+---
 
 ## 核心架构
 
 ```text
 +-------------------------------------------------------------------+
-|                        PC 端 (Windows)                            |
-|  1. 双模自动调度 (main.py):                                        |
-|     - 模式 B (手机热点直连): 检测 WLAN 网关 -> 直连手机 5555/动态端口 |
-|     - 模式 A (Wi-Fi Direct 并发): WinRT WiFiDirect Legacy AP      |
-|       (不断电脑当前主 Wi-Fi，虚拟网卡 270+ Mbps 高速直连)          |
-|  2. USB 秒级自激活 (usb_watcher.py):                              |
-|     - 监听 USB 设备插入 -> 自动 adb tcpip 5555 -> 提示可拔线       |
-|  3. VPN 防断连路由保护 (vpn_route.py):                            |
-|     - 检测全局虚拟网卡 VPN (如 Anchorfree HSS / TUN)              |
-|     - 自动为手机直连 IP 添加 /32 最高优先级直连路由，退出自动清理   |
-|  4. 双通道设备发现 (discovery.py):                                |
-|     - UDP 信标监听 (端口 37555) + ARP/子网快速端口探测 (免装 App 可用)|
+|                        PC 端 (Windows 10/11)                      |
+|  1. 桌面 GUI (pc/run_gui.py) & CLI (pc/run_direct_adb.py)         |
+|     - 一键启动并发直连: 拉起 wfd-host.exe (5GHz DIRECT-P2-DirectADB) |
+|     - 自动监听 UDP 37555 信标 + ARP 邻居探测 + mDNS 无线调试       |
+|  2. 原生 Rust Wi-Fi Direct 宿主 (pc/wfd-host)                     |
+|     - WinRT WiFiDirectAdvertisementPublisher + ConnectionListener |
+|  3. 辅助工具                                                       |
+|     - USB 插入自动激活 tcpip 5555 (usb_watcher.py)                |
+|     - 全局 VPN /32 路由保护 (vpn_route.py)                        |
+|     - 跨网加密隧道 (cloud_tunnel.py, 基于 cloudflared)             |
 +-------------------------------------------------------------------+
-                     ▲   Wi-Fi Direct (270+ Mbps)
-                     │   或 手机热点直连局域网
-                     ▼
+                 ▲   5GHz Wi-Fi Direct (192.168.137.x)
+                 │   仅调试流量走 p2p0 副卡，主网 wlan0 / 5G 不断网
+                 ▼
 +-------------------------------------------------------------------+
-|                  Android 端轻量伴侣 App (可选增强)                  |
-|  - 实时检测本机 adbd 5555 / 系统无线调试状态                       |
-|  - 定时向 PC 广播 UDP 信标 (设备型号 + 当前 ADB 端口 + 配对辅助)   |
-|  - 支持 Root 一键开启 tcpip 5555 / 非 Root 快捷跳转系统无线调试    |
+|               Android 伴侣 App (无线ADB-v0.4.0.apk)                |
+|  - P2pDirectManager.kt: discoverPeers + WpsInfo.PBC 副卡直连      |
+|    (内置 25s UDP 心跳保活 + 断线 2.5s 自动退避重连)                |
+|  - BeaconSender.kt: 广播本机型号、ADB 端口及首次无线配对码         |
+|  - MainActivity.kt: 支持 Android 11+ 免线配对 & 跨网 wss:// 连接   |
 +-------------------------------------------------------------------+
 ```
+
+---
+
+## 快速开始
+
+### 1. 环境准备
+- **PC 端**：Windows 10/11（带无线网卡），安装 Python 3.9+，并确保 `adb.exe` 在系统 `PATH` 中（或位于 Android SDK `platform-tools` 目录）。
+- **手机端**：Android 10 及以上系统（已在 OPPO ColorOS、小米 HyperOS 实测通过），安装仓库 `apk/无线ADB-v0.4.0.apk`。
+
+### 2. 首次使用说明（重要）
+
+#### 方式 A：Android 11+ 全程免 USB 线（首次无线配对）
+1. 在手机 **「设置 → 开发者选项 → 无线调试」** 中开启无线调试，点击 **「使用配对码配对设备」**，记下 **配对端口** 和 **6 位配对码**。
+2. 确保手机 **WLAN 开关处于开启状态**（无需连接路由器，连着家里 Wi-Fi 或只开开关用 5G 均可）。
+3. 电脑端运行 GUI：
+   ```powershell
+   python pc/run_gui.py
+   ```
+   点击顶部 **「⚡ 一键启动并发直连」**。
+4. 手机端打开 **「无线ADB v0.4.0」**，把刚才的配对端口和 6 位配对码填入下方 **「新电脑首次无数据线配对（可选）」** 输入框。
+5. 依次点击手机端 **「📡 P2P 副卡直连电脑（不断原网/5G）」**（授予附近 WLAN/位置权限）和 **「⚡ 一键连接电脑」**，电脑端会自动完成 `adb pair` 信任配对并连上。
+
+> **提示**：首次配对成功一次后，以后只要手机系统「无线调试」开着（或执行过 `adb tcpip 5555`），再使用就**不再需要配对码**，直接点 P2P 副卡直连即可。
+
+#### 方式 B：Android 10 及以下 / 有 USB 线最快激活（插一次线即可）
+1. 用 USB 线把手机连上电脑并允许 USB 调试。
+2. 电脑端运行 `python pc/run_gui.py`（勾选了「USB 自动激活 5555」），或直接执行 `pc/Install-APK-To-Phones.bat` 一键安装 APK 并激活 `adb tcpip 5555`。
+3. 拔掉 USB 线，之后直接点击电脑端 **「⚡ 一键启动并发直连」** + 手机端 **「📡 P2P 副卡直连电脑」** 即可秒连（手机重启后需再插线激活一次 `5555`）。
+
+---
 
 ## 目录结构
 
 ```text
-direct-adb/
+DirectADB/
 ├── README.md
+├── LICENSE
+├── apk/
+│   └── 无线ADB-v0.4.0.apk           # 预编译 Android 伴侣 App
 ├── pc/
-│   ├── run_direct_adb.py         # 启动入口脚本
-│   ├── direct_adb/
-│   │   ├── __init__.py
-│   │   ├── adb.py                # ADB 路径探测与命令封装
-│   │   ├── network.py            # Windows 网卡/热点/Wi-Fi Direct/VPN 探测
-│   │   ├── vpn_route.py          # /32 最高优先级静态路由管理（防 VPN 劫持）
-│   │   ├── wifidirect.py         # WinRT Wi-Fi Direct 并发热点启动与状态管理
-│   │   ├── usb_watcher.py        # USB 插入自动激活 adb tcpip 5555 守护线程
-│   │   ├── discovery.py          # UDP 37555 信标监听 + 子网/ARP 零 App 兜底扫描
-│   │   └── main.py               # CLI 主控制循环（双模自适应调度）
-│   └── scripts/
-│       └── wifidirect_host.ps1   # Windows PowerShell 5.1 WinRT 并发 Wi-Fi Direct 宿主
-└── android/                      # Android 端轻量伴侣 App (Kotlin + Gradle)
+│   ├── run_gui.py                    # Windows 桌面 GUI 入口（推荐）
+│   ├── run_direct_adb.py             # CLI 命令行入口
+│   ├── direct_adb/                   # 核心调度、ADB、Wi-Fi Direct、VPN 路由、隧道模块
+│   ├── wfd-host/                     # Rust 原生 WinRT Wi-Fi Direct 并发宿主源码
+│   └── scripts/                      # PowerShell 兜底宿主与图标脚本
+└── android/                          # Android 伴侣 App 源码 (Kotlin + Gradle)
 ```
 
-## 快速开始
+---
 
-### 1. 查看当前网络环境与 VPN 状态
-```powershell
-python D:\AntigravityWorkspace\direct-adb\pc\run_direct_adb.py status
-```
+## 常见问题
 
-### 2. 启动双模自适应模式（推荐）
-```powershell
-python D:\AntigravityWorkspace\direct-adb\pc\run_direct_adb.py auto
-```
-- 如果电脑当前**连着手机热点**：自动进入**模式 B（热点直连）**，直接探测手机网关并 `adb connect`。
-- 如果电脑当前**连着公司/家里普通 Wi-Fi**：自动进入**模式 A（Wi-Fi Direct 并发）**，在不断当前 Wi-Fi 的情况下拉起 `DIRECT-xx-DirectADB` 热点，手机连上后自动 `adb connect`。
-- 后台同时运行 **USB 插入自动激活**（插线 1 秒自动 `adb tcpip 5555`）与 **VPN `/32` 直连路由保护**。
-
-### 3. 其他常用子命令
-```powershell
-# 仅启动模式 A（Wi-Fi Direct 并发直连）
-python D:\AntigravityWorkspace\direct-adb\pc\run_direct_adb.py direct
-
-# 仅启动模式 B（手机热点直连）
-python D:\AntigravityWorkspace\direct-adb\pc\run_direct_adb.py hotspot
-
-# 仅后台监听 USB 插入并自动激活 tcpip 5555
-python D:\AntigravityWorkspace\direct-adb\pc\run_direct_adb.py watch-usb
-
-# 手动为某个手机 IP 添加/清理防 VPN 劫持的 /32 路由（需管理员权限）
-python D:\AntigravityWorkspace\direct-adb\pc\run_direct_adb.py route-fix 192.168.137.42
-python D:\AntigravityWorkspace\direct-adb\pc\run_direct_adb.py route-clean
-```
-
-> **提示**：添加 Windows `/32` 静态路由（防全局 VPN 劫持）需要**以管理员身份运行终端**；若未以管理员运行，工具仍可正常完成 Wi-Fi Direct / 热点发现和 `adb connect`，并会在检测到活跃 VPN 时给出明确提示与一键命令。
+- **为什么小米/OPPO 点 P2P 连接提示「通道正忙」？**
+  - Android 的 `WifiP2pManager`（`p2p0` 副卡）要求手机系统 **WLAN 开关必须处于打开状态**（无需连上任何路由器），并且不能同时开启占用并发天线的「个人热点」。
+- **为什么只点 P2P 副卡后显示「已通 · 等ADB」？**
+  - 请确认手机端已开启系统「无线调试」或曾激活 `tcpip 5555`；若设备支持固定 `5555` 端口，PC 端会自动通过 ARP 探测并连接。
+- **如何从源码编译 Rust `wfd-host.exe`？**
+  ```powershell
+  cd pc/wfd-host
+  cargo build --release
+  # 将 target/release/wfd-host.exe 复制到 pc/bin/wfd-host.exe
+  ```
