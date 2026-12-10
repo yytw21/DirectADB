@@ -7,17 +7,25 @@
 
 ---
 
-## 为什么做 DirectADB？（与同类工具的区别）
+## 与同类工具相比，DirectADB 的核心优势
 
-日常用传统无线 ADB 时，经常会遇到几个痛点：
-1. **电脑和手机不在同一局域网**（例如公司内网隔离、校园网 AP 隔离、电脑插网线而手机用 5G），普通无线 ADB 直接连不上。
-2. **用手机主网卡 `wlan0` 连电脑热点会顶掉原网**：一旦连上电脑开的 `DIRECT-` / 移动热点，手机原本有网的 Wi-Fi 就会断开。
-3. **电脑开了全局 VPN / 代理（TUN 模式）**：无线 ADB 流量容易被 VPN 路由劫持，连上就断或直接超时。
+**为什么不是重复造轮子？**
 
-**DirectADB v0.4.0 的核心方案：手机双网卡分流（`p2p0` + `wlan0`/5G）**
-- **Android 端**（`P2pDirectManager.kt`）调用手机独立的 **`p2p0`（`p2p-wlan0-0`）副卡**直连电脑并发通道（`192.168.137.0/24`），**完全不动手机主 Wi-Fi（`wlan0`）或 5G 移动数据**，做到「手机满血上网 + 无线 ADB 不断连」。
-- **PC 端**（Rust 原生 `wfd-host.exe` + Python Tkinter GUI）基于 Windows WinRT `WiFiDirectAdvertisementPublisher` + `WiFiDirectConnectionListener` 拉起 5GHz Wi-Fi Direct 并发通道，同样**不断电脑当前 Wi-Fi**。
-- **内置配套能力**：支持 Android 11+ 免 USB 无线配对、USB 插入自动激活 `tcpip 5555`、VPN `/32` 静态直连路由保护、Cloudflare 跨网加密隧道（远程 5G 调试）以及一键 `scrcpy` 投屏。
+- **同类工具的局限**（Android Studio 无线调试 / 普通无线 ADB 脚本）：
+  - 必须要求手机和电脑在**同一个局域网路由器**下，遇到公司/校园网 AP 隔离、电脑插网线没连同一 Wi-Fi、或开了全局 VPN（TUN 模式）就会直接连不上；
+  - 如果电脑开普通热点让手机主网卡 `wlan0` 去连，手机原本有网的 Wi-Fi 又会被顶掉。
+- **DirectADB 的核心优势**：
+  1. **双端不断原网（`p2p0` 副卡分流 + Windows Wi-Fi Direct 并发）**：PC 端用原生 Rust 调用 WinRT Wi-Fi Direct，不断电脑 Wi-Fi；手机端走独立 `p2p0`（`p2p-wlan0-0`）副卡直连（`192.168.137.0/24`），**完全不影响手机主 Wi-Fi 和 5G 满血上网**。
+  2. **专治疑难网络环境**：内置全局 VPN `/32` 静态路由保护、Android 11+ 免 USB 无线配对、USB 插入自动激活 `tcpip 5555`，以及 Cloudflare 跨网远程调试隧道（支持 5G 远程连回家里电脑）与一键 `scrcpy` 投屏。
+
+| 对比维度 | 传统无线 ADB / AS 无线调试 | 电脑普通热点直连 | **DirectADB (v0.4.0)** |
+| :--- | :---: | :---: | :---: |
+| 电脑插网线 / AP 隔离可用 | ❌ | ✅ | ✅ |
+| 手机主 Wi-Fi 不断网 | ✅ | ❌（被顶掉） | ✅（走 `p2p0` 副卡） |
+| 电脑主 Wi-Fi 不断网 | ✅ | 部分受限 | ✅（WinRT 并发通道） |
+| 全局 VPN / TUN 代理防劫持 | ❌ | ❌ | ✅（`/32` 静态路由保护） |
+| Android 11+ 全程免 USB 配对 | ✅ | 需手动 | ✅（UDP 信标自动配对） |
+| 跨网 5G 远程调试 | ❌ | ❌ | ✅（Cloudflare 隧道） |
 
 ---
 
