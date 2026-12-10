@@ -54,8 +54,8 @@ class DirectAdbApp(tk.Tk):
             pass
         super().__init__()
         self.title(f"无线ADB v{__version__}")
-        self.geometry("900x580")
-        self.minsize(820, 520)
+        self.geometry("940x680")
+        self.minsize(860, 620)
         self.configure(bg=BG_CANVAS)
 
         icon_path = Path(__file__).resolve().parent.parent / "assets" / "wireless-adb.ico"
@@ -318,7 +318,7 @@ class DirectAdbApp(tk.Tk):
         ).pack(fill="x", pady=(0, 8))
 
         cols = ("type", "serial", "model", "state")
-        self.tree = ttk.Treeview(dev_card, columns=cols, show="headings", height=5)
+        self.tree = ttk.Treeview(dev_card, columns=cols, show="headings", height=4)
         self.tree.heading("type", text="连接方式")
         self.tree.heading("serial", text="序列号 / IP:端口")
         self.tree.heading("model", text="设备型号")
@@ -327,10 +327,10 @@ class DirectAdbApp(tk.Tk):
         self.tree.column("serial", width=240)
         self.tree.column("model", width=220)
         self.tree.column("state", width=180, anchor="center")
-        self.tree.pack(fill="both", expand=True)
 
         dev_btns = tk.Frame(dev_card, bg=BG_CARD)
-        dev_btns.pack(fill="x", pady=(10, 0))
+        dev_btns.pack(side="bottom", fill="x", pady=(10, 0))
+        self.tree.pack(side="top", fill="both", expand=True)
         ttk.Button(dev_btns, text="📺 一键 scrcpy 投屏", command=self.action_scrcpy).pack(side="left", padx=(0, 6))
         ttk.Button(dev_btns, text="⚡ 激活 tcpip 5555", command=self.action_tcpip).pack(side="left", padx=(0, 6))
         ttk.Button(dev_btns, text="🔌 断开选中设备", command=self.action_disconnect).pack(side="left", padx=(0, 6))
