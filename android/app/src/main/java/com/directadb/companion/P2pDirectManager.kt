@@ -45,6 +45,26 @@ class P2pDirectManager(
     private var keepaliveThread: Thread? = null
     private var pendingSsid = ""
     private var pendingPass = ""
+    @Volatile
+    private var currentTargetAddr = ""
+    private val failedPeerAddrs = HashSet<String>()
+    private var handshakeTimeoutRunnable: Runnable? = null
+
+    private fun getLastGoAddr(): String {
+        return context.getSharedPreferences("direct_adb_prefs", Context.MODE_PRIVATE)
+            .getString("last_p2p_go_addr", "") ?: ""
+    }
+
+    private fun saveLastGoAddr(addr: String) {
+        if (addr.isBlank()) return
+        context.getSharedPreferences("direct_adb_prefs", Context.MODE_PRIVATE)
+            .edit().putString("last_p2p_go_addr", addr).apply()
+    }
+
+    private fun cancelHandshakeTimeout() {
+        handshakeTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+        handshakeTimeoutRunnable = null
+    }
 
     fun init() {
         if (manager != null) return
@@ -72,13 +92,31 @@ class P2pDirectManager(
                             for (d in list) {
                                 Log.d("P2pDirect", "Peer: name=${d.deviceName} addr=${d.deviceAddress} isGO=${d.isGroupOwner} status=${d.status}")
                             }
-                            val target: WifiP2pDevice? = list.firstOrNull { it.isGroupOwner }
-                                ?: list.firstOrNull {
-                                    it.deviceName.contains("DESKTOP", ignoreCase = true) ||
+                            val savedAddr = getLastGoAddr()
+                            var target: WifiP2pDevice? = if (savedAddr.isNotEmpty()) {
+                                list.firstOrNull {
+                                    it.deviceAddress.equals(savedAddr, ignoreCase = true) &&
+                                        !failedPeerAddrs.contains(it.deviceAddress.lowercase())
+                                }
+                            } else null
+
+                            if (target == null) {
+                                val candidates = list.filter {
+                                    it.isGroupOwner ||
+                                        it.deviceName.contains("DESKTOP", ignoreCase = true) ||
                                         it.deviceName.contains("DirectADB", ignoreCase = true)
                                 }
+                                target = candidates.firstOrNull {
+                                    !failedPeerAddrs.contains(it.deviceAddress.lowercase())
+                                }
+                                if (target == null && candidates.isNotEmpty()) {
+                                    failedPeerAddrs.clear()
+                                    target = candidates.firstOrNull()
+                                }
+                            }
                             if (target != null && pendingPeerConnect) {
                                 pendingPeerConnect = false
+                                currentTargetAddr = target.deviceAddress
                                 val cfg = WifiP2pConfig().apply {
                                     deviceAddress = target.deviceAddress
                                     wps.setup = WpsInfo.PBC
@@ -93,9 +131,21 @@ class P2pDirectManager(
                         val netInfo = intent.getParcelableExtra<NetworkInfo>(WifiP2pManager.EXTRA_NETWORK_INFO)
                         Log.d("P2pDirect", "CONNECTION_CHANGED isConnected=${netInfo?.isConnected}")
                         if (netInfo?.isConnected == true) {
+                            cancelHandshakeTimeout()
+                            failedPeerAddrs.clear()
                             wasConnected = true
                             reconnectAttempts = 0
                             reconnectScheduled = false
+                            manager?.let { m ->
+                                channel?.let { c ->
+                                    m.requestGroupInfo(c) { grp ->
+                                        val goAddr = grp?.owner?.deviceAddress ?: currentTargetAddr
+                                        if (goAddr.isNotEmpty()) {
+                                            saveLastGoAddr(goAddr)
+                                        }
+                                    }
+                                }
+                            }
                             queryP2pIpAndNotify()
                         } else if (!pendingPeerConnect) {
                             stopKeepalive()
@@ -222,15 +272,38 @@ class P2pDirectManager(
         config: WifiP2pConfig,
         ssid: String
     ) {
+        cancelHandshakeTimeout()
         mgr.connect(ch, config, object : WifiP2pManager.ActionListener {
             override fun onSuccess() {
                 onState(false, "", "P2P 副卡握手成功，等待分配调试 IP...")
+                val timeoutTask = Runnable {
+                    if (findP2pIp().isEmpty() && !userDisconnected) {
+                        Log.d("P2pDirect", "Handshake 12s timeout for $ssid ($currentTargetAddr), cancelling")
+                        if (currentTargetAddr.isNotEmpty()) {
+                            failedPeerAddrs.add(currentTargetAddr.lowercase())
+                        }
+                        try {
+                            mgr.cancelConnect(ch, null)
+                        } catch (_: Exception) {
+                        }
+                        if (reconnectAttempts < 6) {
+                            wasConnected = true
+                            scheduleAutoReconnect()
+                        } else {
+                            onState(false, "", "P2P 副卡握手超时，请重试")
+                        }
+                    }
+                }
+                handshakeTimeoutRunnable = timeoutTask
+                mainHandler.postDelayed(timeoutTask, 12000L)
+
                 // 延迟查询一次 IP，防止部分 ROM 广播延迟
                 Thread {
                     for (i in 1..6) {
                         Thread.sleep(700)
                         val ip = findP2pIp()
                         if (ip.isNotEmpty()) {
+                            cancelHandshakeTimeout()
                             startKeepalive(ip)
                             onState(true, ip, "📡 P2P 副卡已直连 ($ip)，主网/5G 不断网")
                             break
@@ -318,6 +391,8 @@ class P2pDirectManager(
         userDisconnected = true
         wasConnected = false
         reconnectScheduled = false
+        cancelHandshakeTimeout()
+        failedPeerAddrs.clear()
         mainHandler.removeCallbacksAndMessages(null)
         pendingPeerConnect = false
         stopKeepalive()
