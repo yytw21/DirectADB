@@ -8,6 +8,7 @@ import sys
 import threading
 import time
 import tkinter as tk
+import webbrowser
 from pathlib import Path
 from tkinter import messagebox, ttk
 from typing import Dict, Optional
@@ -26,6 +27,7 @@ from .network import (
 )
 from .qr_dialog import CloudTunnelQrDialog, WifiQrDialog
 from .scrcpy import find_scrcpy, launch_scrcpy
+from .updater import GITHUB_RELEASES_PAGE, fetch_latest_release, is_newer_version
 from .usb_watcher import UsbAutoActivator
 from .vpn_route import VpnRouteManager, is_admin
 from .wifidirect import WiFiDirectHost, find_wfd_host_exe
@@ -224,6 +226,8 @@ class DirectAdbApp(tk.Tk):
             anchor="w",
         ).pack(fill="x", pady=(2, 0))
 
+        self.btn_version = ttk.Button(hero, text=f"v{__version__} · 检查更新", command=self.action_check_update)
+        self.btn_version.pack(side="right", padx=(8, 0))
         ttk.Button(hero, text="🔄 刷新连接状态", command=self.action_refresh_all_status).pack(side="right", padx=(10, 0))
 
         # 卡片 1：网络与运行状态
@@ -829,6 +833,44 @@ class DirectAdbApp(tk.Tk):
                 self.after(0, lambda: messagebox.showerror("跨网隧道启动失败", str(exc)))
 
         threading.Thread(target=_start_task, daemon=True).start()
+
+    def action_check_update(self) -> None:
+        self.btn_version.configure(text="⏳ 检查中...", state="disabled")
+        self._set_hint("正在检查 GitHub 最新版本...")
+
+        def _task() -> None:
+            try:
+                info = fetch_latest_release(timeout=8.0)
+                has_new = bool(info.tag) and is_newer_version(info.tag, __version__)
+
+                def _on_done() -> None:
+                    self.btn_version.configure(text=f"v{__version__} · 检查更新", state="normal")
+                    if has_new:
+                        preview = info.notes[:400] + ("..." if len(info.notes) > 400 else "")
+                        self._set_hint(f"🎉 发现新版本 {info.tag}")
+                        if messagebox.askyesno(
+                            "发现新版本",
+                            f"当前版本：v{__version__}\n最新版本：{info.tag}\n\n{preview}\n\n是否立即打开下载？",
+                        ):
+                            webbrowser.open(info.exe_url or info.html_url)
+                    else:
+                        self._set_hint(f"✅ 当前已是最新版本 (v{__version__})")
+                        messagebox.showinfo("检查更新", f"当前已是最新版本 (v{__version__})。")
+
+                self.after(0, _on_done)
+            except Exception as exc:
+                def _on_err() -> None:
+                    self.btn_version.configure(text=f"v{__version__} · 检查更新", state="normal")
+                    self._set_hint(f"检查更新失败: {exc}")
+                    if messagebox.askyesno(
+                        "检查更新失败",
+                        f"无法连接 GitHub 检查更新：\n{exc}\n\n是否手动打开发布页查看？",
+                    ):
+                        webbrowser.open(GITHUB_RELEASES_PAGE)
+
+                self.after(0, _on_err)
+
+        threading.Thread(target=_task, daemon=True).start()
 
     def _on_close(self) -> None:
         if self.cloud_tunnel:

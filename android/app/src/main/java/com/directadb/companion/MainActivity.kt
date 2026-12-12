@@ -2,6 +2,7 @@ package com.directadb.companion
 
 import android.Manifest
 import android.app.Activity
+import android.app.AlertDialog
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
@@ -10,6 +11,7 @@ import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
+import android.net.Uri
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
 import android.os.Build
@@ -23,6 +25,9 @@ import android.widget.Button
 import android.widget.EditText
 import android.widget.TextView
 import android.widget.Toast
+import org.json.JSONObject
+import java.net.HttpURLConnection
+import java.net.URL
 
 class MainActivity : Activity() {
     private val uiHandler = Handler(Looper.getMainLooper())
@@ -53,6 +58,7 @@ class MainActivity : Activity() {
     private var cloudConnected: Boolean = false
 
     private lateinit var tvConnBadge: TextView
+    private lateinit var btnVersionUpdate: TextView
     private lateinit var tvStatus: TextView
     private lateinit var tvBeaconLog: TextView
     private lateinit var etAdbPort: EditText
@@ -86,6 +92,7 @@ class MainActivity : Activity() {
         }
 
         tvConnBadge = findViewById(R.id.tvConnBadge)
+        btnVersionUpdate = findViewById(R.id.btnVersionUpdate)
         tvStatus = findViewById(R.id.tvStatus)
         tvBeaconLog = findViewById(R.id.tvBeaconLog)
         etAdbPort = findViewById(R.id.etAdbPort)
@@ -97,6 +104,16 @@ class MainActivity : Activity() {
         tvP2pStatus = findViewById(R.id.tvP2pStatus)
         btnCloudToggle = findViewById(R.id.btnCloudToggle)
         tvCloudStatus = findViewById(R.id.tvCloudStatus)
+
+        val currentVer = try {
+            packageManager.getPackageInfo(packageName, 0).versionName ?: "0.4.2"
+        } catch (_: Exception) {
+            "0.4.2"
+        }
+        btnVersionUpdate.text = "v$currentVer · 检查更新"
+        btnVersionUpdate.setOnClickListener {
+            checkAppUpdate(currentVer)
+        }
 
         p2pManager = P2pDirectManager(this) { connected, ip, statusText ->
             p2pConnected = connected
@@ -230,6 +247,81 @@ class MainActivity : Activity() {
                 Toast.makeText(this, "已通过扫码自动连接跨网隧道", Toast.LENGTH_SHORT).show()
             }
         }
+    }
+
+    private fun checkAppUpdate(currentVer: String) {
+        btnVersionUpdate.isEnabled = false
+        btnVersionUpdate.text = "检查中..."
+        Thread {
+            try {
+                val conn = (URL("https://api.github.com/repos/yytw21/DirectADB/releases/latest").openConnection() as HttpURLConnection).apply {
+                    connectTimeout = 8000
+                    readTimeout = 8000
+                    setRequestProperty("Accept", "application/vnd.github+json")
+                    setRequestProperty("User-Agent", "DirectADB-Android")
+                }
+                val code = conn.responseCode
+                val body = (if (code in 200..299) conn.inputStream else conn.errorStream)
+                    ?.bufferedReader()?.use { it.readText() } ?: ""
+                conn.disconnect()
+                if (code !in 200..299) {
+                    throw RuntimeException("HTTP $code")
+                }
+                val json = JSONObject(body)
+                val tag = json.optString("tag_name", "").trim()
+                val notes = json.optString("body", "").trim()
+                val htmlUrl = json.optString("html_url", "https://github.com/yytw21/DirectADB/releases").trim()
+                var apkUrl = ""
+                val assets = json.optJSONArray("assets")
+                if (assets != null) {
+                    for (i in 0 until assets.length()) {
+                        val a = assets.optJSONObject(i) ?: continue
+                        val name = a.optString("name", "").lowercase()
+                        if (name.endsWith(".apk")) {
+                            apkUrl = a.optString("browser_download_url", "")
+                            break
+                        }
+                    }
+                }
+                val hasNew = tag.isNotEmpty() && isNewerVersion(tag, currentVer)
+                uiHandler.post {
+                    btnVersionUpdate.isEnabled = true
+                    btnVersionUpdate.text = "v$currentVer · 检查更新"
+                    if (hasNew) {
+                        val preview = if (notes.length > 300) notes.substring(0, 300) + "..." else notes
+                        AlertDialog.Builder(this)
+                            .setTitle("发现新版本 $tag")
+                            .setMessage("当前版本：v$currentVer\n最新版本：$tag\n\n$preview")
+                            .setPositiveButton("立即下载") { _, _ ->
+                                val targetUrl = if (apkUrl.isNotEmpty()) apkUrl else htmlUrl
+                                startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(targetUrl)))
+                            }
+                            .setNegativeButton("暂不", null)
+                            .show()
+                    } else {
+                        Toast.makeText(this, "✅ 当前已是最新版本 (v$currentVer)", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            } catch (e: Exception) {
+                uiHandler.post {
+                    btnVersionUpdate.isEnabled = true
+                    btnVersionUpdate.text = "v$currentVer · 检查更新"
+                    Toast.makeText(this, "检查更新失败: ${e.message}", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }.start()
+    }
+
+    private fun isNewerVersion(latest: String, current: String): Boolean {
+        val a = Regex("\\d+").findAll(latest).map { it.value.toIntOrNull() ?: 0 }.toList()
+        val b = Regex("\\d+").findAll(current).map { it.value.toIntOrNull() ?: 0 }.toList()
+        val maxLen = maxOf(a.size, b.size)
+        for (i in 0 until maxLen) {
+            val av = if (i < a.size) a[i] else 0
+            val bv = if (i < b.size) b[i] else 0
+            if (av != bv) return av > bv
+        }
+        return false
     }
 
     override fun onDestroy() {
