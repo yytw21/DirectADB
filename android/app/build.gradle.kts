@@ -8,7 +8,7 @@ android {
     compileSdk = 35
 
     defaultConfig {
-        applicationId = "com.directadb.companion"
+        applicationId = "io.github.yytw21.directadb"
         minSdk = 26
         targetSdk = 35
         versionCode = 8

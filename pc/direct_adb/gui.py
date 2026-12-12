@@ -50,7 +50,7 @@ BADGE_GRAY_FG = "#64748B"
 class DirectAdbApp(tk.Tk):
     def __init__(self) -> None:
         try:
-            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("DirectADB.WirelessADB")
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("io.github.yytw21.directadb")
         except Exception:
             pass
         super().__init__()
