@@ -9,14 +9,15 @@ from pathlib import Path
 from typing import Optional, Tuple
 
 
-def find_scrcpy() -> Optional[str]:
-    found = shutil.which("scrcpy")
-    if found:
-        return found
+PC_ROOT = Path(__file__).resolve().parent.parent
 
+
+def find_scrcpy() -> Optional[str]:
     candidates = [
         os.environ.get("SCRCPY_PATH"),
-        r"D:\DirectADB\bin\scrcpy.exe",
+        str(PC_ROOT / "bin" / "scrcpy.exe"),
+        str(PC_ROOT / "bin" / "scrcpy" / "scrcpy.exe"),
+        shutil.which("scrcpy"),
         r"D:\scrcpy\scrcpy.exe",
         r"C:\scrcpy\scrcpy.exe",
         os.path.join(os.environ.get("LOCALAPPDATA", ""), "Microsoft", "WinGet", "Links", "scrcpy.exe"),
@@ -40,7 +41,7 @@ def launch_scrcpy(
         return (
             False,
             "未检测到 scrcpy.exe。请安装 scrcpy（如运行 `winget install Genymobile.scrcpy`）"
-            "或将其放入 D:\\DirectADB\\bin\\ 目录。",
+            f"或将其放入 {PC_ROOT / 'bin'} 目录。",
         )
 
     cmd = [
