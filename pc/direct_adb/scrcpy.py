@@ -33,7 +33,9 @@ def launch_scrcpy(
     serial: str,
     title: str = "",
     max_fps: int = 60,
-    video_bit_rate: str = "8M",
+    video_bit_rate: str = "3M",
+    max_size: int = 1280,
+    no_audio: bool = True,
     scrcpy_path: Optional[str] = None,
 ) -> Tuple[bool, str]:
     exe = scrcpy_path or find_scrcpy()
@@ -48,9 +50,13 @@ def launch_scrcpy(
         exe,
         "-s",
         serial,
+        f"--max-size={max_size}",
         f"--max-fps={max_fps}",
         f"--video-bit-rate={video_bit_rate}",
+        "--video-codec=h264",
     ]
+    if no_audio:
+        cmd.append("--no-audio")
     if title:
         cmd.append(f"--window-title=DirectADB - {title}")
 
