@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import json
+import sys
 import threading
 import time
 import tkinter as tk
@@ -58,7 +59,8 @@ class DirectAdbApp(tk.Tk):
         self.minsize(860, 620)
         self.configure(bg=BG_CANVAS)
 
-        icon_path = Path(__file__).resolve().parent.parent / "assets" / "wireless-adb.ico"
+        icon_base = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent.parent))
+        icon_path = icon_base / "assets" / "wireless-adb.ico"
         if icon_path.is_file():
             try:
                 self.iconbitmap(str(icon_path))

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+import sys
 import threading
 import time
 from dataclasses import dataclass
@@ -12,14 +13,17 @@ from typing import Callable, Optional
 
 from . import DEFAULT_WFD_PASS, DEFAULT_WFD_SSID
 
-PC_ROOT = Path(__file__).resolve().parent.parent
+PC_ROOT = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent.parent))
+EXE_ROOT = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else PC_ROOT
 PS_SCRIPT_PATH = PC_ROOT / "scripts" / "wifidirect_host.ps1"
 
 
 def find_wfd_host_exe() -> Optional[Path]:
     candidates = [
+        EXE_ROOT / "bin" / "wfd-host.exe",
         PC_ROOT / "bin" / "wfd-host.exe",
         PC_ROOT / "wfd-host" / "target" / "release" / "wfd-host.exe",
+        EXE_ROOT / "wfd-host.exe",
         PC_ROOT / "wfd-host.exe",
     ]
     for p in candidates:

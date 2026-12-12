@@ -27,7 +27,7 @@
                 android:layout_width="0dp"
                 android:layout_height="wrap_content"
                 android:layout_weight="1"
-                android:text="无线ADB v0.4.0"
+                android:text="无线ADB v0.4.2"
                 android:textColor="#0F172A"
                 android:textSize="24sp"
                 android:textStyle="bold" />
