@@ -34,6 +34,8 @@ class P2pDirectManager(
     @Volatile
     private var pendingPeerConnect = false
     @Volatile
+    private var connectingInProgress = false
+    @Volatile
     private var userDisconnected = false
     @Volatile
     private var wasConnected = false
@@ -49,6 +51,8 @@ class P2pDirectManager(
     private var currentTargetAddr = ""
     private val failedPeerAddrs = HashSet<String>()
     private var handshakeTimeoutRunnable: Runnable? = null
+    private var autoReconnectRunnable: Runnable? = null
+    private var discoveryFallbackRunnable: Runnable? = null
 
     private fun getLastGoAddr(): String {
         return context.getSharedPreferences("direct_adb_prefs", Context.MODE_PRIVATE)
@@ -64,6 +68,15 @@ class P2pDirectManager(
     private fun cancelHandshakeTimeout() {
         handshakeTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
         handshakeTimeoutRunnable = null
+    }
+
+    private fun cancelPendingTimers() {
+        cancelHandshakeTimeout()
+        autoReconnectRunnable?.let { mainHandler.removeCallbacks(it) }
+        autoReconnectRunnable = null
+        discoveryFallbackRunnable?.let { mainHandler.removeCallbacks(it) }
+        discoveryFallbackRunnable = null
+        reconnectScheduled = false
     }
 
     fun init() {
@@ -131,11 +144,12 @@ class P2pDirectManager(
                         val netInfo = intent.getParcelableExtra<NetworkInfo>(WifiP2pManager.EXTRA_NETWORK_INFO)
                         Log.d("P2pDirect", "CONNECTION_CHANGED isConnected=${netInfo?.isConnected}")
                         if (netInfo?.isConnected == true) {
-                            cancelHandshakeTimeout()
+                            cancelPendingTimers()
+                            pendingPeerConnect = false
+                            connectingInProgress = false
                             failedPeerAddrs.clear()
                             wasConnected = true
                             reconnectAttempts = 0
-                            reconnectScheduled = false
                             manager?.let { m ->
                                 channel?.let { c ->
                                     m.requestGroupInfo(c) { grp ->
@@ -147,7 +161,7 @@ class P2pDirectManager(
                                 }
                             }
                             queryP2pIpAndNotify()
-                        } else if (!pendingPeerConnect) {
+                        } else if (!pendingPeerConnect && !connectingInProgress) {
                             stopKeepalive()
                             if (wasConnected && !userDisconnected && pendingSsid.isNotEmpty() && reconnectAttempts < 6) {
                                 scheduleAutoReconnect()
@@ -173,7 +187,8 @@ class P2pDirectManager(
         userDisconnected = false
         wasConnected = false
         reconnectAttempts = 0
-        reconnectScheduled = false
+        connectingInProgress = false
+        cancelPendingTimers()
         mainHandler.removeCallbacksAndMessages(null)
         connectInternal(ssid, passphrase, isAutoReconnect = false)
     }
@@ -216,17 +231,20 @@ class P2pDirectManager(
     }
 
     private fun scheduleAutoReconnect() {
-        if (reconnectScheduled || userDisconnected) return
+        if (reconnectScheduled || userDisconnected || findP2pIp().isNotEmpty()) return
         reconnectScheduled = true
         reconnectAttempts += 1
         onState(false, "", "P2P 副卡断开，2.5 秒后自动重连 ($reconnectAttempts/6)...")
-        mainHandler.postDelayed({
+        val task = Runnable {
             reconnectScheduled = false
-            if (!userDisconnected && pendingSsid.isNotEmpty()) {
+            autoReconnectRunnable = null
+            if (!userDisconnected && pendingSsid.isNotEmpty() && findP2pIp().isEmpty()) {
                 Log.d("P2pDirect", "Auto-reconnecting attempt $reconnectAttempts to $pendingSsid")
                 connectInternal(pendingSsid, pendingPass, isAutoReconnect = true)
             }
-        }, 2500L)
+        }
+        autoReconnectRunnable = task
+        mainHandler.postDelayed(task, 2500L)
     }
 
     @SuppressLint("MissingPermission")
@@ -236,12 +254,13 @@ class P2pDirectManager(
         formattedSsid: String,
         passphrase: String
     ) {
+        discoveryFallbackRunnable?.let { mainHandler.removeCallbacks(it) }
         mgr.discoverPeers(ch, object : WifiP2pManager.ActionListener {
             override fun onSuccess() {
                 Log.d("P2pDirect", "discoverPeers started")
-                Thread {
-                    Thread.sleep(4500)
-                    if (pendingPeerConnect) {
+                val fallback = Runnable {
+                    discoveryFallbackRunnable = null
+                    if (pendingPeerConnect && !userDisconnected) {
                         pendingPeerConnect = false
                         Log.d("P2pDirect", "No P2P peer found in 4.5s, fallback to SSID+Passphrase")
                         val config = WifiP2pConfig.Builder()
@@ -250,7 +269,9 @@ class P2pDirectManager(
                             .build()
                         doConnect(mgr, ch, config, formattedSsid)
                     }
-                }.start()
+                }
+                discoveryFallbackRunnable = fallback
+                mainHandler.postDelayed(fallback, 4500L)
             }
 
             override fun onFailure(reason: Int) {
@@ -273,10 +294,12 @@ class P2pDirectManager(
         ssid: String
     ) {
         cancelHandshakeTimeout()
+        connectingInProgress = true
         mgr.connect(ch, config, object : WifiP2pManager.ActionListener {
             override fun onSuccess() {
                 onState(false, "", "P2P 副卡握手成功，等待分配调试 IP...")
                 val timeoutTask = Runnable {
+                    connectingInProgress = false
                     if (findP2pIp().isEmpty() && !userDisconnected) {
                         Log.d("P2pDirect", "Handshake 12s timeout for $ssid ($currentTargetAddr), cancelling")
                         if (currentTargetAddr.isNotEmpty()) {
@@ -313,6 +336,8 @@ class P2pDirectManager(
             }
 
             override fun onFailure(reason: Int) {
+                connectingInProgress = false
+                cancelHandshakeTimeout()
                 val hint = when (reason) {
                     WifiP2pManager.P2P_UNSUPPORTED -> "系统不支持 P2P"
                     WifiP2pManager.BUSY -> "P2P 通道正忙，请稍后重试"
@@ -390,8 +415,8 @@ class P2pDirectManager(
     fun disconnect() {
         userDisconnected = true
         wasConnected = false
-        reconnectScheduled = false
-        cancelHandshakeTimeout()
+        connectingInProgress = false
+        cancelPendingTimers()
         failedPeerAddrs.clear()
         mainHandler.removeCallbacksAndMessages(null)
         pendingPeerConnect = false
