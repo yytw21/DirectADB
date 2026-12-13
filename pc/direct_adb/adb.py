@@ -5,9 +5,13 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import List, Optional, Tuple
+
+PC_ROOT = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent.parent))
+EXE_ROOT = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parent.parent
 
 
 @dataclass
@@ -41,12 +45,13 @@ class AdbClient:
 
     @staticmethod
     def find_adb() -> Optional[str]:
-        found = shutil.which("adb")
-        if found:
-            return found
-
         candidates = [
             os.environ.get("ADB_PATH"),
+            str(EXE_ROOT / "bin" / "adb.exe"),
+            str(EXE_ROOT / "bin" / "scrcpy" / "adb.exe"),
+            str(PC_ROOT / "bin" / "adb.exe"),
+            str(PC_ROOT / "bin" / "scrcpy" / "adb.exe"),
+            shutil.which("adb"),
             os.path.join(os.environ.get("ANDROID_HOME", ""), "platform-tools", "adb.exe"),
             os.path.join(os.environ.get("ANDROID_SDK_ROOT", ""), "platform-tools", "adb.exe"),
             os.path.join(
@@ -56,7 +61,6 @@ class AdbClient:
                 "platform-tools",
                 "adb.exe",
             ),
-            r"D:\CodexData\legacy-D-codex-20261010\toolcache\location-guard\android-sdk\platform-tools\adb.exe",
         ]
         for path in candidates:
             if path and Path(path).is_file():

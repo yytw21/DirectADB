@@ -60,9 +60,12 @@
 
 ## 快速开始
 
-### 1. 环境准备
-- **PC 端**：Windows 10/11（带无线网卡），安装 Python 3.9+，并确保 `adb.exe` 在系统 `PATH` 中（或位于 Android SDK `platform-tools` 目录）。
-- **手机端**：Android 10 及以上系统（已在 OPPO ColorOS、小米 HyperOS 实测通过），安装仓库 `apk/无线ADB-v0.4.0.apk`。
+### 1. 直接下载安装包（推荐 · 纯净电脑零依赖开箱即用）
+- **PC 端**：前往 [GitHub Releases](https://github.com/yytw21/DirectADB/releases) 下载 **`DirectADB-Setup-v0.4.3-x64.exe`**，双击一路「下一步 → 安装」即可。
+  - 已完整内置 **Python 运行环境、`wfd-host.exe`、`adb.exe` 及 `scrcpy.exe`（含全部依赖 DLL）**，即使电脑从未装过 Python、Android SDK 或 scrcpy 也能直接连接与一键投屏！
+- **手机端**：下载安装 Release 中的 **`DirectADB-v0.4.3.apk`**（Android 10+，已在 OPPO ColorOS、小米 HyperOS 实测通过）。
+
+> *(开发者源码运行)*：如需直接运行源码，请安装 Python 3.9+ 后执行 `python pc/run_gui.py`。
 
 ### 2. 首次使用说明（重要）
 

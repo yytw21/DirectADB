@@ -25,3 +25,10 @@ pc/bin/gnirehtet/
 .DS_Store
 Thumbs.db
 *.log
+
+# Installer & PyInstaller build outputs
+dist_release/
+pc/dist/
+pc/build/
+pc/DirectADB.spec
+
