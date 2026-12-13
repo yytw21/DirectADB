@@ -18,7 +18,7 @@
   1. **双端不断原网（`p2p0` 副卡分流 + Windows Wi-Fi Direct 并发）**：PC 端用原生 Rust 调用 WinRT Wi-Fi Direct，不断电脑 Wi-Fi；手机端走独立 `p2p0`（`p2p-wlan0-0`）副卡直连（`192.168.137.0/24`），**完全不影响手机主 Wi-Fi 和 5G 满血上网**。
   2. **专治疑难网络环境**：内置全局 VPN `/32` 静态路由保护、Android 11+ 免 USB 无线配对、USB 插入自动激活 `tcpip 5555`，以及 Cloudflare 跨网远程调试隧道（支持 5G 远程连回家里电脑）与一键 `scrcpy` 投屏。
 
-| 对比维度 | 传统无线 ADB / AS 无线调试 | 电脑普通热点直连 | **DirectADB (v0.4.0)** |
+| 对比维度 | 传统无线 ADB / AS 无线调试 | 电脑普通热点直连 | **DirectADB (v0.4.2)** |
 | :--- | :---: | :---: | :---: |
 | 电脑插网线 / AP 隔离可用 | ❌ | ✅ | ✅ |
 | 手机主 Wi-Fi 不断网 | ✅ | ❌（被顶掉） | ✅（走 `p2p0` 副卡） |
@@ -48,7 +48,7 @@
                  │   仅调试流量走 p2p0 副卡，主网 wlan0 / 5G 不断网
                  ▼
 +-------------------------------------------------------------------+
-|               Android 伴侣 App (无线ADB-v0.4.0.apk)                |
+|               Android 伴侣 App (DirectADB-v0.4.2.apk)               |
 |  - P2pDirectManager.kt: discoverPeers + WpsInfo.PBC 副卡直连      |
 |    (内置 25s UDP 心跳保活 + 断线 2.5s 自动退避重连)                |
 |  - BeaconSender.kt: 广播本机型号、ADB 端口及首次无线配对码         |
@@ -61,9 +61,9 @@
 ## 快速开始
 
 ### 1. 直接下载安装包（推荐 · 纯净电脑零依赖开箱即用）
-- **PC 端**：前往 [GitHub Releases](https://github.com/yytw21/DirectADB/releases) 下载 **`DirectADB-Setup-v0.4.3-x64.exe`**，双击一路「下一步 → 安装」即可。
+- **PC 端**：前往 [GitHub Releases](https://github.com/yytw21/DirectADB/releases) 下载 **`DirectADB-Setup-v0.4.2-x64.exe`**，双击一路「下一步 → 安装」即可。
   - 已完整内置 **Python 运行环境、`wfd-host.exe`、`adb.exe` 及 `scrcpy.exe`（含全部依赖 DLL）**，即使电脑从未装过 Python、Android SDK 或 scrcpy 也能直接连接与一键投屏！
-- **手机端**：下载安装 Release 中的 **`DirectADB-v0.4.3.apk`**（Android 10+，已在 OPPO ColorOS、小米 HyperOS 实测通过）。
+- **手机端**：下载安装 Release 中的 **`DirectADB-v0.4.2.apk`**（Android 10+，已在 OPPO ColorOS、小米 HyperOS 实测通过）。
 
 > *(开发者源码运行)*：如需直接运行源码，请安装 Python 3.9+ 后执行 `python pc/run_gui.py`。
 
@@ -77,7 +77,7 @@
    python pc/run_gui.py
    ```
    点击顶部 **「⚡ 一键启动并发直连」**。
-4. 手机端打开 **「无线ADB v0.4.0」**，把刚才的配对端口和 6 位配对码填入下方 **「新电脑首次无数据线配对（可选）」** 输入框。
+4. 手机端打开 **「无线ADB (DirectADB v0.4.2)」**，把刚才的配对端口和 6 位配对码填入下方 **「新电脑首次无数据线配对（可选）」** 输入框。
 5. 依次点击手机端 **「📡 P2P 副卡直连电脑（不断原网/5G）」**（授予附近 WLAN/位置权限）和 **「⚡ 一键连接电脑」**，电脑端会自动完成 `adb pair` 信任配对并连上。
 
 > **提示**：首次配对成功一次后，以后只要手机系统「无线调试」开着（或执行过 `adb tcpip 5555`），再使用就**不再需要配对码**，直接点 P2P 副卡直连即可。
