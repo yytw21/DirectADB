@@ -226,7 +226,7 @@ class DirectAdbApp(tk.Tk):
             anchor="w",
         ).pack(fill="x", pady=(2, 0))
 
-        self.btn_version = ttk.Button(hero, text=f"v{__version__} · 检查更新", command=self.action_check_update)
+        self.btn_version = ttk.Button(hero, text=f"v{__version__}", width=8, command=self.action_check_update)
         self.btn_version.pack(side="right", padx=(8, 0))
         ttk.Button(hero, text="🔄 刷新连接状态", command=self.action_refresh_all_status).pack(side="right", padx=(10, 0))
 
@@ -844,7 +844,7 @@ class DirectAdbApp(tk.Tk):
                 has_new = bool(info.tag) and is_newer_version(info.tag, __version__)
 
                 def _on_done() -> None:
-                    self.btn_version.configure(text=f"v{__version__} · 检查更新", state="normal")
+                    self.btn_version.configure(text=f"v{__version__}", state="normal")
                     if has_new:
                         preview = info.notes[:400] + ("..." if len(info.notes) > 400 else "")
                         self._set_hint(f"🎉 发现新版本 {info.tag}")
@@ -860,7 +860,7 @@ class DirectAdbApp(tk.Tk):
                 self.after(0, _on_done)
             except Exception as exc:
                 def _on_err() -> None:
-                    self.btn_version.configure(text=f"v{__version__} · 检查更新", state="normal")
+                    self.btn_version.configure(text=f"v{__version__}", state="normal")
                     self._set_hint(f"检查更新失败: {exc}")
                     if messagebox.askyesno(
                         "检查更新失败",

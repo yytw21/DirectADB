@@ -110,7 +110,7 @@ class MainActivity : Activity() {
         } catch (_: Exception) {
             "0.4.2"
         }
-        btnVersionUpdate.text = "v$currentVer · 检查更新"
+        btnVersionUpdate.text = "无线ADB v$currentVer"
         btnVersionUpdate.setOnClickListener {
             checkAppUpdate(currentVer)
         }
@@ -251,7 +251,7 @@ class MainActivity : Activity() {
 
     private fun checkAppUpdate(currentVer: String) {
         btnVersionUpdate.isEnabled = false
-        btnVersionUpdate.text = "检查中..."
+        Toast.makeText(this, "正在检查更新...", Toast.LENGTH_SHORT).show()
         Thread {
             try {
                 val conn = (URL("https://api.github.com/repos/yytw21/DirectADB/releases/latest").openConnection() as HttpURLConnection).apply {
@@ -286,7 +286,7 @@ class MainActivity : Activity() {
                 val hasNew = tag.isNotEmpty() && isNewerVersion(tag, currentVer)
                 uiHandler.post {
                     btnVersionUpdate.isEnabled = true
-                    btnVersionUpdate.text = "v$currentVer · 检查更新"
+                    btnVersionUpdate.text = "无线ADB v$currentVer"
                     if (hasNew) {
                         val preview = if (notes.length > 300) notes.substring(0, 300) + "..." else notes
                         AlertDialog.Builder(this)
@@ -305,7 +305,7 @@ class MainActivity : Activity() {
             } catch (e: Exception) {
                 uiHandler.post {
                     btnVersionUpdate.isEnabled = true
-                    btnVersionUpdate.text = "v$currentVer · 检查更新"
+                    btnVersionUpdate.text = "无线ADB v$currentVer"
                     Toast.makeText(this, "检查更新失败: ${e.message}", Toast.LENGTH_SHORT).show()
                 }
             }
