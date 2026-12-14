@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import subprocess
 import sys
+import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import List, Optional, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 
 PC_ROOT = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent.parent))
 EXE_ROOT = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parent.parent
@@ -33,6 +35,42 @@ class AdbDevice:
     @property
     def is_usb(self) -> bool:
         return not self.is_tcp and not self.serial.startswith("adb-")
+
+
+class DeviceIpIndex:
+    """把 adb 设备对应到手机 IP。
+
+    普通无线连接的序列号就是 IP:端口；系统「无线调试」连接的序列号是
+    adb-xxxx._adb-tls-connect._tcp，不含 IP，需要向手机查询。
+    """
+
+    TTL = 10.0
+
+    def __init__(self) -> None:
+        self._ips: Dict[str, Tuple[str, float, Set[str]]] = {}
+
+    def update(self, adb: "AdbClient", devs: List[AdbDevice]) -> None:
+        """在后台线程调用：只查询序列号不含 IP 的无线设备，结果缓存数秒。"""
+        now = time.monotonic()
+        named = [d for d in devs if d.is_tcp and d.state == "device" and "._tcp" in d.serial]
+        for gone in set(self._ips) - {d.serial for d in named}:
+            self._ips.pop(gone, None)
+        for d in named:
+            cached = self._ips.get(d.serial)
+            if cached and cached[0] == d.transport_id and now - cached[1] < self.TTL:
+                continue
+            code, out, _ = adb.run(["-s", d.serial, "shell", "ip", "-4", "-o", "addr"], timeout=4.0)
+            if code == 0:
+                ips = {ip for ip in re.findall(r"inet (\d+\.\d+\.\d+\.\d+)", out) if not ip.startswith("127.")}
+                self._ips[d.serial] = (d.transport_id, now, ips)
+
+    def matches(self, d: AdbDevice, ip: str) -> bool:
+        if not ip or not d.is_tcp:
+            return False
+        if d.serial.startswith(f"{ip}:"):
+            return True
+        cached = self._ips.get(d.serial)
+        return bool(cached) and ip in cached[2]
 
 
 class AdbClient:

@@ -35,6 +35,8 @@ class MainActivity : Activity() {
     private var p2pManager: P2pDirectManager? = null
     private var p2pConnected = false
     private var p2pActive = false
+    @Volatile
+    private var hotspotOnMainWifi = false
     private var pcConfirmDialog: AlertDialog? = null
     private lateinit var trust: TrustStore
     private val declinedPcs = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
@@ -111,19 +113,26 @@ class MainActivity : Activity() {
 
         trust = TrustStore(this)
         findViewById<Button>(R.id.btnTrustList).setOnClickListener { showTrustList() }
-        p2pManager = P2pDirectManager(this, trust, { name, address -> confirmP2pPeer(name, address) }) { connected, ip, statusText ->
-            p2pConnected = connected
+        p2pManager = P2pDirectManager(this, trust, { name, address -> confirmP2pPeer(name, address) }) { connected, ip, rawText ->
+            // 手机也可能把电脑热点当普通 Wi-Fi 连（占用主网卡 wlan0），这不是 P2P 副卡，要如实显示
+            hotspotOnMainWifi = connected && NetworkHelper.getLocalIpv4List().any { (iface, addr) -> iface == "wlan0" && addr == ip }
+            val statusText = if (hotspotOnMainWifi) {
+                "📶 主 Wi-Fi 已连到电脑热点 ($ip)，未使用 P2P 副卡。想同时连其他 Wi-Fi，请先断开该热点再点上方按钮"
+            } else rawText
+            p2pConnected = connected && !hotspotOnMainWifi
+            if (hotspotOnMainWifi) p2pActive = false
             if (!connected && !statusText.startsWith("正在") && !statusText.contains("握手成功") && !statusText.contains("自动重连")) {
                 p2pActive = false
             }
             uiHandler.post {
                 tvP2pStatus.text = statusText
-                if (connected) {
+                if (p2pConnected) {
                     btnP2pDirect.text = "■ 断开 P2P 副卡 ($ip)"
                     refreshStatus()
                 } else if (!p2pActive) {
                     btnP2pDirect.text = "📡 P2P 副卡直连电脑（不断原网/5G）"
                 }
+                if (hotspotOnMainWifi) refreshStatus()
                 updateConnectionBadge()
             }
         }
@@ -327,7 +336,7 @@ class MainActivity : Activity() {
         confirmOpen.set(true)
         uiHandler.post {
             askPc(name, "P2P 地址：$address",
-                onAllow = { trust.allow(key, name); startP2pConnect() },
+                onAllow = { trust.allow(key, name); p2pManager?.approvePeer(name, address) },
                 onCancel = { p2pManager?.declinePeer(address) },
                 onBlock = { trust.block(key, name); p2pManager?.disconnect() })
         }

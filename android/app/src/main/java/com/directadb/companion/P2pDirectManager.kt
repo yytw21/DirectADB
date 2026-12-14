@@ -25,7 +25,7 @@ import java.net.InetAddress
 class P2pDirectManager(
     private val context: Context,
     private val trust: TrustStore,
-    /** 首次遇到某台电脑时请用户确认；允许后由调用方重新发起 connect */
+    /** 首次遇到某台电脑时请用户确认；允许后由调用方调用 approvePeer */
     private val onConfirmPeer: (name: String, address: String) -> Unit,
     private val onState: (connected: Boolean, p2pIp: String, statusText: String) -> Unit
 ) {
@@ -145,12 +145,7 @@ class P2pDirectManager(
                                     onConfirmPeer(target.deviceName, target.deviceAddress)
                                     return@requestPeers
                                 }
-                                val cfg = WifiP2pConfig().apply {
-                                    deviceAddress = target.deviceAddress
-                                    wps.setup = WpsInfo.PBC
-                                }
-                                Log.d("P2pDirect", "Connecting via peer discovery to ${target.deviceName} (${target.deviceAddress})")
-                                doConnect(mgr, ch, cfg, target.deviceName)
+                                connectPeer(mgr, ch, target.deviceName, target.deviceAddress)
                             }
                         }
                     }
@@ -275,6 +270,7 @@ class P2pDirectManager(
         mgr.discoverPeers(ch, object : WifiP2pManager.ActionListener {
             override fun onSuccess() {
                 Log.d("P2pDirect", "discoverPeers started")
+                onState(false, "", "正在搜索电脑（最多 ${DISCOVERY_TIMEOUT_MS / 1000} 秒）...")
                 val fallback = Runnable {
                     discoveryFallbackRunnable = null
                     if (pendingPeerConnect && !userDisconnected) {
@@ -283,7 +279,7 @@ class P2pDirectManager(
                             onState(false, "", "附近只有已拉黑的电脑，未连接")
                             return@Runnable
                         }
-                        Log.d("P2pDirect", "No P2P peer found in 4.5s, fallback to SSID+Passphrase")
+                        Log.d("P2pDirect", "No P2P peer found in ${DISCOVERY_TIMEOUT_MS / 1000}s, fallback to SSID+Passphrase")
                         val config = WifiP2pConfig.Builder()
                             .setNetworkName(formattedSsid)
                             .setPassphrase(passphrase)
@@ -292,7 +288,7 @@ class P2pDirectManager(
                     }
                 }
                 discoveryFallbackRunnable = fallback
-                mainHandler.postDelayed(fallback, 4500L)
+                mainHandler.postDelayed(fallback, DISCOVERY_TIMEOUT_MS)
             }
 
             override fun onFailure(reason: Int) {
@@ -307,12 +303,42 @@ class P2pDirectManager(
         })
     }
 
+    private fun connectPeer(
+        mgr: WifiP2pManager,
+        ch: WifiP2pManager.Channel,
+        name: String,
+        address: String,
+        onFail: (() -> Unit)? = null
+    ) {
+        val cfg = WifiP2pConfig().apply {
+            deviceAddress = address
+            wps.setup = WpsInfo.PBC
+        }
+        Log.d("P2pDirect", "Connecting via peer discovery to $name ($address)")
+        doConnect(mgr, ch, cfg, name, onFail)
+    }
+
+    /**
+     * 用户在确认框点了允许：直接连接刚才发现的这台，不重新搜索
+     * （部分机型再次搜索很慢，会超时落入备用路径而连不上）。确认太久、对方已从列表消失时才重新搜索。
+     */
+    fun approvePeer(name: String, address: String) {
+        if (!awaitingConfirm) return
+        awaitingConfirm = false
+        val mgr = manager ?: return
+        val ch = channel ?: return
+        cancelPendingTimers()
+        currentTargetAddr = address
+        connectPeer(mgr, ch, name, address) { connect(pendingSsid, pendingPass) }
+    }
+
     @SuppressLint("MissingPermission")
     private fun doConnect(
         mgr: WifiP2pManager,
         ch: WifiP2pManager.Channel,
         config: WifiP2pConfig,
-        ssid: String
+        ssid: String,
+        onFail: (() -> Unit)? = null
     ) {
         cancelHandshakeTimeout()
         connectingInProgress = true
@@ -357,8 +383,13 @@ class P2pDirectManager(
             }
 
             override fun onFailure(reason: Int) {
+                Log.d("P2pDirect", "connect failed reason=$reason")
                 connectingInProgress = false
                 cancelHandshakeTimeout()
+                if (onFail != null) {
+                    onFail()
+                    return
+                }
                 val hint = when (reason) {
                     WifiP2pManager.P2P_UNSUPPORTED -> "系统不支持 P2P"
                     WifiP2pManager.BUSY -> "P2P 通道正忙，请稍后重试"
@@ -468,5 +499,10 @@ class P2pDirectManager(
             }
             registered = false
         }
+    }
+
+    companion object {
+        /** 搜索电脑的最长等待时间；搜到会立即连接。部分机型搜索较慢，不能设得太短。 */
+        private const val DISCOVERY_TIMEOUT_MS = 30_000L
     }
 }

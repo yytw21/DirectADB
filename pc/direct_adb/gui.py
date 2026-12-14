@@ -14,7 +14,7 @@ from tkinter import messagebox, ttk
 from typing import Dict, Optional
 
 from . import DEFAULT_ADB_PORT, DEFAULT_WFD_PASS, DEFAULT_WFD_SSID, __version__
-from .adb import AdbClient, AdbDevice
+from .adb import AdbClient, AdbDevice, DeviceIpIndex
 from .discovery import DiscoveredPhone, UdpBeaconListener
 from .net_share import PcNetworkSharer
 from .network import (
@@ -85,6 +85,7 @@ class DirectAdbApp(tk.Tk):
         self._paired_targets: set[str] = set()
         self._last_ip_attempt: Dict[str, float] = {}
         self._devices_cache: list[AdbDevice] = []
+        self._device_ips = DeviceIpIndex()
         self._history: Dict[str, int] = self._load_history()
 
         self.var_mode_status = tk.StringVar(value="待机中 · 点击左侧按钮一键连接手机")
@@ -386,7 +387,7 @@ class DirectAdbApp(tk.Tk):
 
     def _check_ip_connected(self, ip: str) -> tuple[bool, bool]:
         for d in self._devices_cache:
-            if d.is_tcp and d.state == "device" and d.serial.startswith(f"{ip}:"):
+            if d.state == "device" and self._device_ips.matches(d, ip):
                 return True, (d.serial in self.net_sharer.shared_serials)
         return False, False
 
@@ -444,6 +445,7 @@ class DirectAdbApp(tk.Tk):
                 if hw_id:
                     seen_hardware.add(hw_id)
             cleaned.append(d)
+        self._device_ips.update(self.adb, cleaned)
 
         if self.var_auto_net_share.get():
             for d in cleaned:
@@ -599,7 +601,7 @@ class DirectAdbApp(tk.Tk):
     def _check_blocked(self, device_id: str, ip: str) -> bool:
         if not self.trust.is_blocked(device_id, ip):
             return False
-        if any(d.is_tcp and d.serial.startswith(f"{ip}:") for d in self._devices_cache):
+        if any(self._device_ips.matches(d, ip) for d in self._devices_cache):
             self._disconnect_blocked(device_id, ip)
         return True
 
@@ -609,7 +611,7 @@ class DirectAdbApp(tk.Tk):
 
         def _task() -> None:
             for d in list(self._devices_cache):
-                if self.adb and d.is_tcp and d.serial.startswith(f"{ip}:"):
+                if self.adb and self._device_ips.matches(d, ip):
                     self.adb.disconnect(d.serial)
             self.refresh_devices()
 
@@ -629,7 +631,7 @@ class DirectAdbApp(tk.Tk):
         target = f"{phone.ip}:{phone.adb_port}"
         with self._connect_lock:
             for d in self._devices_cache:
-                if d.is_tcp and d.state == "device" and d.serial.startswith(f"{phone.ip}:"):
+                if d.state == "device" and self._device_ips.matches(d, phone.ip):
                     return
 
             # 手动输入地址本身就是用户的明确选择，其余来源都要先确认
