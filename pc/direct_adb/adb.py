@@ -152,7 +152,7 @@ class AdbClient:
     def mdns_services(self) -> List[Tuple[str, int, str]]:
         """
         调用 adb mdns services 发现局域网/直连网卡上开启了 Android 11+ 无线调试的设备。
-        返回: [(ip, port, service_type), ...]
+        返回: [(ip, port, instance_name), ...]，instance_name 含设备序列号，可用于识别设备
         """
         code, out, _ = self.run(["mdns", "services"], timeout=5.0)
         if code != 0 or not out:
@@ -175,5 +175,5 @@ class AdbClient:
             except ValueError:
                 continue
             if "_adb-tls-connect" in svc_type or "_adb._tcp" in svc_type:
-                results.append((ip, port, svc_type))
+                results.append((ip, port, parts[0]))
         return results

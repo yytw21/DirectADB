@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import atexit
 import ctypes
+import ipaddress
 import json
 import subprocess
 from pathlib import Path
-from typing import Dict, Tuple
+from typing import Dict, Optional, Tuple
 
 STATE_FILE = Path.home() / ".direct_adb_routes.json"
 
@@ -17,6 +18,14 @@ def is_admin() -> bool:
         return bool(ctypes.windll.shell32.IsUserAnAdmin())
     except Exception:
         return False
+
+
+def normalize_ipv4(value: object) -> Optional[str]:
+    """返回规范化的 IPv4 字符串；非法输入返回 None。拼进命令行前必须先过这里。"""
+    try:
+        return str(ipaddress.IPv4Address(str(value)))
+    except ValueError:
+        return None
 
 
 class VpnRouteManager:
@@ -30,7 +39,11 @@ class VpnRouteManager:
             try:
                 data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
                 if isinstance(data, dict):
-                    self._managed_routes = {str(k): int(v) for k, v in data.items()}
+                    # 状态文件普通权限即可改写，而本程序可能以管理员运行，内容一律不可信
+                    for k, v in data.items():
+                        ip = normalize_ipv4(k)
+                        if ip and type(v) is int and v > 0:
+                            self._managed_routes[ip] = v
             except Exception:
                 self._managed_routes = {}
 
@@ -54,7 +67,12 @@ class VpnRouteManager:
         """
         为单一手机 IP 添加最高优先级 /32 On-Link 直连路由，绕过全局 VPN 虚拟网卡。
         """
-        if not if_index:
+        ip = normalize_ipv4(target_ip)
+        if not ip:
+            return False, "目标不是有效的 IPv4 地址，跳过路由注入。"
+        target_ip = ip
+        if_index = int(if_index or 0)
+        if if_index <= 0:
             return False, "未找到有效的直连网卡 InterfaceIndex，跳过路由注入。"
 
         if self._managed_routes.get(target_ip) == if_index:
@@ -108,8 +126,10 @@ class VpnRouteManager:
         return False, f"添加 /32 路由失败: {err}"
 
     def remove_route(self, target_ip: str) -> bool:
-        if not is_admin():
+        ip = normalize_ipv4(target_ip)
+        if not ip or not is_admin():
             return False
+        target_ip = ip
         ps = (
             f"Remove-NetRoute -DestinationPrefix '{target_ip}/32' "
             "-Confirm:$false -ErrorAction SilentlyContinue"

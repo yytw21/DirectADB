@@ -5,6 +5,7 @@ from __future__ import annotations
 import ipaddress
 import os
 import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
@@ -12,7 +13,7 @@ from typing import Callable, Optional, Set, Tuple
 
 from .adb import AdbClient
 
-PC_ROOT = Path(__file__).resolve().parent.parent
+PC_ROOT = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parent.parent
 
 # 精简公网路由（仅排除 192.168.0.0/16 与 10.0.0.0/8，避免路由条数过多被系统拒绝）
 PUBLIC_ONLY_ROUTES = (
@@ -28,8 +29,6 @@ def find_gnirehtet_dir() -> Optional[Path]:
     candidates = [
         PC_ROOT / "bin" / "gnirehtet" / "gnirehtet-rust-win64",
         PC_ROOT / "bin" / "gnirehtet",
-        Path(r"D:\DirectADB\bin\gnirehtet\gnirehtet-rust-win64"),
-        Path(r"D:\DirectADB\bin\gnirehtet"),
     ]
     for d in candidates:
         if (d / "gnirehtet.exe").is_file():
@@ -63,7 +62,7 @@ class PcNetworkSharer:
         with self._lock:
             gdir = find_gnirehtet_dir()
             if not gdir:
-                return False, "未找到 gnirehtet.exe（请确认位于 D:\\DirectADB\\bin\\gnirehtet\\）"
+                return False, "未找到 gnirehtet.exe（请将其放入程序目录的 bin\\gnirehtet 文件夹，或重新安装完整版）"
             if self._relay_proc and self._relay_proc.poll() is None:
                 return True, "gnirehtet 中继服务运行中"
 

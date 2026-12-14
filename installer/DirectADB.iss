@@ -1,8 +1,8 @@
 ; DirectADB Windows x64 All-in-One Installer (Inno Setup 6)
-; Bundles DirectADB.exe + wfd-host.exe + adb.exe + scrcpy.exe (Zero external dependencies)
+; Bundles DirectADB.exe + wfd-host.exe + gnirehtet + adb.exe + scrcpy.exe (Zero external dependencies)
 
 #define MyAppName "DirectADB"
-#define MyAppVersion "0.4.2"
+#define MyAppVersion "0.4.4"
 #define MyAppPublisher "yytw21"
 #define MyAppURL "https://github.com/yytw21/DirectADB"
 #define MyAppExeName "DirectADB.exe"
@@ -39,6 +39,7 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 Source: "..\pc\dist\DirectADB.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\pc\bin\wfd-host.exe"; DestDir: "{app}\bin"; Flags: ignoreversion
 Source: "..\pc\bin\scrcpy\*"; DestDir: "{app}\bin\scrcpy"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "..\pc\bin\gnirehtet\*"; DestDir: "{app}\bin\gnirehtet"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "..\pc\scripts\*"; DestDir: "{app}\scripts"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion

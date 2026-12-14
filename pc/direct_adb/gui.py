@@ -15,7 +15,6 @@ from typing import Dict, Optional
 
 from . import DEFAULT_ADB_PORT, DEFAULT_WFD_PASS, DEFAULT_WFD_SSID, __version__
 from .adb import AdbClient, AdbDevice
-from .cloud_tunnel import CloudTunnelServer, find_cloudflared_exe
 from .discovery import DiscoveredPhone, UdpBeaconListener
 from .net_share import PcNetworkSharer
 from .network import (
@@ -25,8 +24,10 @@ from .network import (
     get_network_snapshot,
     probe_tcp_port,
 )
-from .qr_dialog import CloudTunnelQrDialog, WifiQrDialog
+from .qr_dialog import WifiQrDialog
 from .scrcpy import find_scrcpy, launch_scrcpy
+from .trust import CANCEL, TrustGate
+from .trust_dialog import ConfirmPhoneDialog, TrustListDialog
 from .updater import GITHUB_RELEASES_PAGE, fetch_latest_release, is_newer_version
 from .usb_watcher import UsbAutoActivator
 from .vpn_route import VpnRouteManager, is_admin
@@ -72,7 +73,6 @@ class DirectAdbApp(tk.Tk):
         self.adb: Optional[AdbClient] = None
         self.route_mgr = VpnRouteManager()
         self.net_sharer = PcNetworkSharer(on_log=self._noop_log)
-        self.cloud_tunnel: Optional[CloudTunnelServer] = None
         self.usb_watcher: Optional[UsbAutoActivator] = None
         self.beacon_listener: Optional[UdpBeaconListener] = None
         self.wfd_host: Optional[WiFiDirectHost] = None
@@ -99,6 +99,9 @@ class DirectAdbApp(tk.Tk):
         self.var_reuse_wfd = tk.BooleanVar(value=False)  # 默认始终由 wfd-host.exe 保活 Wi-Fi Direct 监听，避免复用旧会话掉线
         self.var_ssid = tk.StringVar(value=DEFAULT_WFD_SSID)
         self.var_pass = tk.StringVar(value=DEFAULT_WFD_PASS)
+        self.trust = TrustGate(on_prompt=self._prompt_phone)
+        self._confirm_dialogs: list[ConfirmPhoneDialog] = []
+        self._hardware_ids: Dict[tuple[str, str], str] = {}
         self.var_port = tk.StringVar(value=str(DEFAULT_ADB_PORT))
         self.var_manual_addr = tk.StringVar(value="")
 
@@ -292,21 +295,7 @@ class DirectAdbApp(tk.Tk):
         ttk.Entry(row3, textvariable=self.var_manual_addr, width=26).pack(side="left", padx=(6, 6))
         ttk.Button(row3, text="立即连接", command=self.action_manual_connect).pack(side="left", padx=(0, 12))
         ttk.Button(row3, text="📷 显示扫码连接二维码", command=self.action_show_qr).pack(side="left", padx=(0, 8))
-        self.btn_cloud = tk.Button(
-            row3,
-            text="🌍 跨网隧道",
-            font=("Microsoft YaHei UI", 9, "bold"),
-            fg="#FFFFFF",
-            bg="#0F766E",
-            activebackground="#115E59",
-            activeforeground="#FFFFFF",
-            relief="flat",
-            cursor="hand2",
-            padx=12,
-            pady=3,
-            command=self.toggle_cloud_tunnel,
-        )
-        self.btn_cloud.pack(side="left")
+        ttk.Button(row3, text="🛡 信任/黑名单", command=lambda: TrustListDialog(self, self.trust, self._disconnect_blocked)).pack(side="left")
 
         # 卡片 3：已连接设备
         dev_outer = tk.Frame(self, bg=BG_CARD, highlightthickness=1, highlightbackground=BORDER_COLOR)
@@ -422,10 +411,20 @@ class DirectAdbApp(tk.Tk):
 
         threading.Thread(target=_task, daemon=True).start()
 
+    def _get_hardware_id(self, d: AdbDevice) -> str:
+        assert self.adb is not None
+        key = (d.serial, d.transport_id)
+        if key not in self._hardware_ids:
+            code, out, _ = self.adb.run(["-s", d.serial, "shell", "getprop", "ro.serialno"], timeout=4.0)
+            if code != 0 or not out or out.lower() == "unknown":
+                return ""  # 取不到就不去重，也不缓存，下次再试
+            self._hardware_ids[key] = out
+        return self._hardware_ids[key]
+
     def _deduplicate_and_clean_devices(self, devs: list[AdbDevice]) -> list[AdbDevice]:
         assert self.adb is not None
         cleaned: list[AdbDevice] = []
-        seen_tcp_models: dict[str, AdbDevice] = {}
+        seen_hardware: set[str] = set()
 
         def _tid(d: AdbDevice) -> int:
             return int(d.transport_id) if d.transport_id.isdigit() else 0
@@ -435,12 +434,15 @@ class DirectAdbApp(tk.Tk):
                 self.adb.disconnect(d.serial)
                 self._connected_targets.discard(d.serial)
                 continue
-            if d.is_tcp and d.state == "device" and d.model:
-                if d.model in seen_tcp_models:
+            if d.is_tcp and d.state == "device":
+                # 按硬件序列号去重：同一台手机的重复通道才断开，两台同型号手机可以并存
+                hw_id = self._get_hardware_id(d)
+                if hw_id and hw_id in seen_hardware:
                     self.adb.disconnect(d.serial)
                     self._connected_targets.discard(d.serial)
                     continue
-                seen_tcp_models[d.model] = d
+                if hw_id:
+                    seen_hardware.add(hw_id)
             cleaned.append(d)
 
         if self.var_auto_net_share.get():
@@ -520,17 +522,11 @@ class DirectAdbApp(tk.Tk):
         return None
 
     def action_refresh_all_status(self) -> None:
-        """一键刷新全部连接状态：重检网卡、重连已映射的跨网隧道端口、刷新设备列表。"""
+        """一键刷新全部连接状态：重检网卡、刷新设备列表。"""
         self._set_hint("🔄 正在刷新连接状态...")
         self.refresh_network_status()
 
         def _task() -> None:
-            if self.adb and self.cloud_tunnel and self.cloud_tunnel.is_running():
-                with self.cloud_tunnel._sessions_lock:
-                    ports = list(self.cloud_tunnel._sessions.keys())
-                for p in ports:
-                    if not self.adb.is_connected("127.0.0.1", p):
-                        self.adb.connect("127.0.0.1", p)
             self.refresh_devices()
             self._set_hint("✅ 连接状态已刷新")
 
@@ -600,6 +596,33 @@ class DirectAdbApp(tk.Tk):
             daemon=True,
         ).start()
 
+    def _check_blocked(self, device_id: str, ip: str) -> bool:
+        if not self.trust.is_blocked(device_id, ip):
+            return False
+        if any(d.is_tcp and d.serial.startswith(f"{ip}:") for d in self._devices_cache):
+            self._disconnect_blocked(device_id, ip)
+        return True
+
+    def _disconnect_blocked(self, key: str, label: str) -> None:
+        """拉黑时若该手机正连着，立即断开。"""
+        ip = self.trust.current_ip(key) or label.rpartition("(")[2].rstrip(")")
+
+        def _task() -> None:
+            for d in list(self._devices_cache):
+                if self.adb and d.is_tcp and d.serial.startswith(f"{ip}:"):
+                    self.adb.disconnect(d.serial)
+            self.refresh_devices()
+
+        threading.Thread(target=_task, daemon=True).start()
+
+    def _prompt_phone(self, phone: DiscoveredPhone, respond) -> None:
+        def _show() -> None:
+            dlg = ConfirmPhoneDialog(self, phone, respond)
+            self._confirm_dialogs = [d for d in self._confirm_dialogs if d.winfo_exists()] + [dlg]
+
+        self._set_hint(f"📱 {phone.model or phone.ip} 请求连接，请在弹窗中确认")
+        self.after(0, _show)
+
     def _handle_discovered_phone(self, phone: DiscoveredPhone) -> None:
         if not self.adb:
             return
@@ -608,6 +631,10 @@ class DirectAdbApp(tk.Tk):
             for d in self._devices_cache:
                 if d.is_tcp and d.state == "device" and d.serial.startswith(f"{phone.ip}:"):
                     return
+
+            # 手动输入地址本身就是用户的明确选择，其余来源都要先确认
+            if phone.source != "手动直连" and not self.trust.authorize(phone):
+                return
 
             now = time.time()
             if phone.source != "手动直连":
@@ -652,6 +679,7 @@ class DirectAdbApp(tk.Tk):
 
         self._running = True
         self._worker_stop.clear()
+        self.trust.reset_session()
         for b in (self.btn_auto, self.btn_direct, self.btn_hotspot):
             b.configure(state="disabled")
         self.btn_stop.configure(state="normal")
@@ -661,6 +689,8 @@ class DirectAdbApp(tk.Tk):
             on_discovered=self._handle_discovered_phone,
             is_ip_connected=self._check_ip_connected,
             on_log=self._noop_log,
+            pc_id=self.trust.pc_id,
+            is_blocked=self._check_blocked,
         )
         self.beacon_listener.start()
 
@@ -681,10 +711,10 @@ class DirectAdbApp(tk.Tk):
                     self._handle_discovered_phone(DiscoveredPhone(ip=ip, adb_port=hport, source="历史记忆"))
 
             while not self._worker_stop.is_set():
-                for ip, mport, _ in self.adb.mdns_services():
+                for ip, mport, name in self.adb.mdns_services():
                     if self._worker_stop.is_set():
                         break
-                    self._handle_discovered_phone(DiscoveredPhone(ip=ip, adb_port=mport, source="mDNS无线调试"))
+                    self._handle_discovered_phone(DiscoveredPhone(ip=ip, adb_port=mport, source="mDNS无线调试", device_id=f"mdns:{name}"))
 
                 cur = get_network_snapshot()
                 det = detect_hotspot_phone(cur, adb_port=port)
@@ -715,8 +745,8 @@ class DirectAdbApp(tk.Tk):
                 det = detect_hotspot_phone(cur, adb_port=port)
                 if det and det[2]:
                     self._handle_discovered_phone(DiscoveredPhone(ip=det[1], adb_port=port, source="hotspot"))
-                for ip, mport, _ in self.adb.mdns_services():
-                    self._handle_discovered_phone(DiscoveredPhone(ip=ip, adb_port=mport, source="mDNS无线调试"))
+                for ip, mport, name in self.adb.mdns_services():
+                    self._handle_discovered_phone(DiscoveredPhone(ip=ip, adb_port=mport, source="mDNS无线调试", device_id=f"mdns:{name}"))
                 self._worker_stop.wait(2.5)
         else:
             existing_wfd = snap.active_wifidirect
@@ -737,8 +767,8 @@ class DirectAdbApp(tk.Tk):
 
             last_keepalive = time.time()
             while not self._worker_stop.is_set():
-                for ip, mport, _ in self.adb.mdns_services():
-                    self._handle_discovered_phone(DiscoveredPhone(ip=ip, adb_port=mport, source="mDNS无线调试"))
+                for ip, mport, name in self.adb.mdns_services():
+                    self._handle_discovered_phone(DiscoveredPhone(ip=ip, adb_port=mport, source="mDNS无线调试", device_id=f"mdns:{name}"))
                 cur = get_network_snapshot()
                 wfd = cur.active_wifidirect
                 if wfd and wfd.if_index:
@@ -776,63 +806,12 @@ class DirectAdbApp(tk.Tk):
             self.wfd_host.stop()
             self.wfd_host = None
         self.route_mgr.cleanup_all()
+        for dlg in self._confirm_dialogs:
+            if dlg.winfo_exists():
+                dlg.answer(CANCEL)
         self.var_wfd_info.set("Wi-Fi Direct 并发通道: 已停止")
         self._reset_buttons()
         self._set_hint("服务已停止")
-
-    def toggle_cloud_tunnel(self) -> None:
-        if self.cloud_tunnel and self.cloud_tunnel.is_running():
-            self.cloud_tunnel.stop()
-            self.cloud_tunnel = None
-            self.btn_cloud.configure(text="🌍 跨网隧道", bg="#0F766E", activebackground="#115E59")
-            self._set_hint("已关闭跨网加密隧道")
-            return
-
-        if not self.adb:
-            messagebox.showerror("错误", "未找到 adb.exe。")
-            return
-        if not find_cloudflared_exe():
-            messagebox.showwarning("缺少组件", "未找到 D:\\DirectADB\\bin\\cloudflared.exe。")
-            return
-
-        self.btn_cloud.configure(text="⏳ 正在建立隧道...", state="disabled")
-        self._set_hint("正在通过 Cloudflare 建立 443 加密跨网隧道（免注册、不改电脑网络）...")
-
-        def _on_phone_ready(local_port: int, model: str) -> None:
-            if not self.adb:
-                return
-            ok, _ = self.adb.connect("127.0.0.1", local_port)
-            if ok:
-                self._set_hint(f"🌍 跨网手机已上线: {model} (127.0.0.1:{local_port})")
-                self.refresh_devices()
-
-        def _on_phone_closed(local_port: int, model: str) -> None:
-            if self.adb:
-                self.adb.disconnect(f"127.0.0.1:{local_port}")
-            self._set_hint(f"跨网手机已断开: {model}")
-            self.refresh_devices()
-
-        def _start_task() -> None:
-            srv = CloudTunnelServer(
-                on_phone_ready=_on_phone_ready,
-                on_phone_closed=_on_phone_closed,
-                on_log=self._set_hint,
-            )
-            try:
-                info = srv.start(timeout=25.0)
-                self.cloud_tunnel = srv
-                self.after(0, lambda: self.btn_cloud.configure(
-                    text="■ 关闭跨网隧道", bg=ACCENT_RED, activebackground=ACCENT_RED_HOVER, state="normal"
-                ))
-                self.after(0, lambda: self._set_hint(f"🌍 跨网加密隧道已就绪: {info.wss_url}"))
-                self.after(0, lambda: CloudTunnelQrDialog(self, info.wss_url))
-            except Exception as exc:
-                self.after(0, lambda: self.btn_cloud.configure(
-                    text="🌍 跨网隧道", bg="#0F766E", activebackground="#115E59", state="normal"
-                ))
-                self.after(0, lambda: messagebox.showerror("跨网隧道启动失败", str(exc)))
-
-        threading.Thread(target=_start_task, daemon=True).start()
 
     def action_check_update(self) -> None:
         self.btn_version.configure(text="⏳ 检查中...", state="disabled")
@@ -859,12 +838,14 @@ class DirectAdbApp(tk.Tk):
 
                 self.after(0, _on_done)
             except Exception as exc:
+                err = str(exc)
+
                 def _on_err() -> None:
                     self.btn_version.configure(text=f"v{__version__}", state="normal")
-                    self._set_hint(f"检查更新失败: {exc}")
+                    self._set_hint(f"检查更新失败: {err}")
                     if messagebox.askyesno(
                         "检查更新失败",
-                        f"无法连接 GitHub 检查更新：\n{exc}\n\n是否手动打开发布页查看？",
+                        f"无法连接 GitHub 检查更新：\n{err}\n\n是否手动打开发布页查看？",
                     ):
                         webbrowser.open(GITHUB_RELEASES_PAGE)
 
@@ -873,9 +854,6 @@ class DirectAdbApp(tk.Tk):
         threading.Thread(target=_task, daemon=True).start()
 
     def _on_close(self) -> None:
-        if self.cloud_tunnel:
-            self.cloud_tunnel.stop()
-            self.cloud_tunnel = None
         self.net_sharer.shutdown_all(self.adb)
         self.stop_service()
         if self.usb_watcher:

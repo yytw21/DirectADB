@@ -24,6 +24,9 @@ import java.net.InetAddress
  */
 class P2pDirectManager(
     private val context: Context,
+    private val trust: TrustStore,
+    /** 首次遇到某台电脑时请用户确认；允许后由调用方重新发起 connect */
+    private val onConfirmPeer: (name: String, address: String) -> Unit,
     private val onState: (connected: Boolean, p2pIp: String, statusText: String) -> Unit
 ) {
     private var manager: WifiP2pManager? = null
@@ -35,6 +38,10 @@ class P2pDirectManager(
     private var pendingPeerConnect = false
     @Volatile
     private var connectingInProgress = false
+    @Volatile
+    private var awaitingConfirm = false
+    @Volatile
+    private var blockedPeerSeen = false
     @Volatile
     private var userDisconnected = false
     @Volatile
@@ -101,7 +108,9 @@ class P2pDirectManager(
                         val mgr = manager ?: return
                         val ch = channel ?: return
                         mgr.requestPeers(ch) { peers ->
-                            val list = peers?.deviceList ?: emptyList()
+                            val found = peers?.deviceList ?: emptyList()
+                            val list = found.filterNot { trust.isBlocked(TrustStore.p2pKey(it.deviceAddress), it.deviceName) }
+                            if (list.size < found.size) blockedPeerSeen = true
                             for (d in list) {
                                 Log.d("P2pDirect", "Peer: name=${d.deviceName} addr=${d.deviceAddress} isGO=${d.isGroupOwner} status=${d.status}")
                             }
@@ -130,6 +139,12 @@ class P2pDirectManager(
                             if (target != null && pendingPeerConnect) {
                                 pendingPeerConnect = false
                                 currentTargetAddr = target.deviceAddress
+                                if (!trust.isTrusted(TrustStore.p2pKey(target.deviceAddress))) {
+                                    awaitingConfirm = true
+                                    onState(false, "", "正在等待你确认是否连接 ${target.deviceName} ...")
+                                    onConfirmPeer(target.deviceName, target.deviceAddress)
+                                    return@requestPeers
+                                }
                                 val cfg = WifiP2pConfig().apply {
                                     deviceAddress = target.deviceAddress
                                     wps.setup = WpsInfo.PBC
@@ -161,7 +176,7 @@ class P2pDirectManager(
                                 }
                             }
                             queryP2pIpAndNotify()
-                        } else if (!pendingPeerConnect && !connectingInProgress) {
+                        } else if (!pendingPeerConnect && !connectingInProgress && !awaitingConfirm) {
                             stopKeepalive()
                             if (wasConnected && !userDisconnected && pendingSsid.isNotEmpty() && reconnectAttempts < 6) {
                                 scheduleAutoReconnect()
@@ -188,6 +203,8 @@ class P2pDirectManager(
         wasConnected = false
         reconnectAttempts = 0
         connectingInProgress = false
+        awaitingConfirm = false
+        blockedPeerSeen = false
         cancelPendingTimers()
         mainHandler.removeCallbacksAndMessages(null)
         connectInternal(ssid, passphrase, isAutoReconnect = false)
@@ -262,6 +279,10 @@ class P2pDirectManager(
                     discoveryFallbackRunnable = null
                     if (pendingPeerConnect && !userDisconnected) {
                         pendingPeerConnect = false
+                        if (blockedPeerSeen) {
+                            onState(false, "", "附近只有已拉黑的电脑，未连接")
+                            return@Runnable
+                        }
                         Log.d("P2pDirect", "No P2P peer found in 4.5s, fallback to SSID+Passphrase")
                         val config = WifiP2pConfig.Builder()
                             .setNetworkName(formattedSsid)
@@ -411,8 +432,15 @@ class P2pDirectManager(
         return ""
     }
 
+    /** 用户在确认框点了取消：本次不再连这台，下次点击会尝试附近其他电脑。 */
+    fun declinePeer(address: String) {
+        disconnect()
+        failedPeerAddrs.add(address.lowercase())
+    }
+
     @SuppressLint("MissingPermission")
     fun disconnect() {
+        awaitingConfirm = false
         userDisconnected = true
         wasConnected = false
         connectingInProgress = false

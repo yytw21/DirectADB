@@ -66,6 +66,9 @@ data class PcAckState(
 )
 
 class BeaconSender(
+    private val deviceId: String,
+    /** 由界面决定是否允许某台电脑连接；未知电脑会弹框并先返回 PENDING */
+    private val decide: (pcId: String, pcName: String, pcIp: String) -> Trust,
     private val adbPortProvider: () -> Int,
     private val pairPortProvider: () -> Int,
     private val pairCodeProvider: () -> String,
@@ -88,13 +91,10 @@ class BeaconSender(
 
                 while (running.get()) {
                     try {
-                        val payload = JSONObject().apply {
-                            put("app", "DirectADB")
-                            put("model", "${Build.MANUFACTURER} ${Build.MODEL}".trim())
-                            put("adb_port", adbPortProvider())
-                            put("pair_port", pairPortProvider())
-                            put("pair_code", pairCodeProvider())
-                        }.toString().toByteArray(Charsets.UTF_8)
+                        // 广播内容不含配对码：它等同于 adb 授权凭据，只单独发给用户允许过的电脑
+                        val payload = buildPayload().toString().toByteArray(Charsets.UTF_8)
+                        val replied = HashSet<String>()
+                        var waitingConfirm = false
 
                         val targets = collectBroadcastTargets()
                         for (target in targets) {
@@ -120,6 +120,13 @@ class BeaconSender(
                                 val json = JSONObject(text)
                                 if (json.optString("app") == "DirectADB") {
                                     val ack = json.optString("ack")
+                                    val pcId = json.optString("pc_id")
+                                    if (pcId.isNotEmpty()) {
+                                        val verdict = decide(pcId, json.optString("pc_name", "电脑"), resp.address.hostAddress ?: "")
+                                        if (verdict == Trust.PENDING) waitingConfirm = true
+                                        else if (replied.add(pcId)) sendVerdict(socket, resp.address, pcId, verdict == Trust.ALLOW)
+                                        if (verdict != Trust.ALLOW) continue
+                                    }
                                     if (ack == "connected") {
                                         lastConnectedAt = System.currentTimeMillis()
                                         lastPcName = json.optString("pc_name", "电脑")
@@ -136,10 +143,10 @@ class BeaconSender(
                         val isConn = (System.currentTimeMillis() - lastConnectedAt) < 7000L
                         onAckState(PcAckState(isConn, lastPcName, lastSharing))
                         onTick(
-                            if (isConn) {
-                                "已连接至 $lastPcName (端口 ${adbPortProvider()})"
-                            } else {
-                                "正在向电脑广播信号 (端口 ${adbPortProvider()})"
+                            when {
+                                isConn -> "已连接至 $lastPcName (端口 ${adbPortProvider()})"
+                                waitingConfirm -> "发现电脑，请在弹窗中确认是否允许连接"
+                                else -> "正在向电脑广播信号 (端口 ${adbPortProvider()})"
                             }
                         )
                     } catch (e: Exception) {
@@ -163,6 +170,26 @@ class BeaconSender(
         running.set(false)
         worker?.interrupt()
         worker = null
+    }
+
+    private fun buildPayload(): JSONObject = JSONObject().apply {
+        put("app", "DirectADB")
+        put("id", deviceId)
+        put("model", "${Build.MANUFACTURER} ${Build.MODEL}".trim())
+        put("adb_port", adbPortProvider())
+    }
+
+    /** 单独告知某台电脑：用户是否允许它连接；允许时附带首次配对信息。 */
+    private fun sendVerdict(socket: DatagramSocket, address: InetAddress, pcId: String, allow: Boolean) {
+        val data = buildPayload().apply {
+            put("pc_id", pcId)
+            put("allow", allow)
+            if (allow) {
+                put("pair_port", pairPortProvider())
+                put("pair_code", pairCodeProvider())
+            }
+        }.toString().toByteArray(Charsets.UTF_8)
+        socket.send(DatagramPacket(data, data.size, address, NetworkHelper.BEACON_PORT))
     }
 
     private fun collectBroadcastTargets(): List<InetAddress> {

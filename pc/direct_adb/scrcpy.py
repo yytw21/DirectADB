@@ -19,8 +19,6 @@ def find_scrcpy() -> Optional[str]:
         str(PC_ROOT / "bin" / "scrcpy.exe"),
         str(PC_ROOT / "bin" / "scrcpy" / "scrcpy.exe"),
         shutil.which("scrcpy"),
-        r"D:\scrcpy\scrcpy.exe",
-        r"C:\scrcpy\scrcpy.exe",
         os.path.join(os.environ.get("LOCALAPPDATA", ""), "Microsoft", "WinGet", "Links", "scrcpy.exe"),
         os.path.join(os.environ.get("USERPROFILE", ""), "scoop", "shims", "scrcpy.exe"),
     ]

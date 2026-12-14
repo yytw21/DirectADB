@@ -20,6 +20,8 @@ class DiscoveredPhone:
     source: str = "probe"
     pair_port: int = 0
     pair_code: str = ""
+    device_id: str = ""
+    phone_allowed: Optional[bool] = None  # 手机端用户是否已允许本机连接；None 表示尚未表态
 
 
 class UdpBeaconListener:
@@ -31,7 +33,11 @@ class UdpBeaconListener:
         is_ip_connected: Optional[Callable[[str], tuple[bool, bool]]] = None,
         port: int = BEACON_UDP_PORT,
         on_log: Optional[Callable[[str], None]] = None,
+        pc_id: str = "",
+        is_blocked: Optional[Callable[[str, str], bool]] = None,
     ) -> None:
+        self.pc_id = pc_id
+        self.is_blocked = is_blocked or (lambda _id, _ip: False)
         self.on_discovered = on_discovered
         self.is_ip_connected = is_ip_connected
         self.port = port
@@ -81,6 +87,12 @@ class UdpBeaconListener:
                 if payload.get("app") != "DirectADB":
                     continue
                 ip = addr[0]
+                device_id = str(payload.get("id") or "")[:64]
+                if self.is_blocked(device_id, ip):
+                    continue  # 已拉黑：不回应，也不进入后续流程
+                phone_allowed = None
+                if self.pc_id and payload.get("pc_id") == self.pc_id:
+                    phone_allowed = payload.get("allow") is True
                 phone = DiscoveredPhone(
                     ip=ip,
                     adb_port=int(payload.get("adb_port") or DEFAULT_ADB_PORT),
@@ -88,6 +100,8 @@ class UdpBeaconListener:
                     source="beacon",
                     pair_port=int(payload.get("pair_port") or 0),
                     pair_code=str(payload.get("pair_code") or ""),
+                    device_id=device_id,
+                    phone_allowed=phone_allowed,
                 )
                 self.on_discovered(phone)
 
@@ -100,6 +114,7 @@ class UdpBeaconListener:
                         "app": "DirectADB",
                         "ack": "connected" if connected else "seen",
                         "pc_name": self._pc_name,
+                        "pc_id": self.pc_id,
                         "sharing": sharing,
                     }
                 ).encode("utf-8")

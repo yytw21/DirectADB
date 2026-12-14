@@ -19,6 +19,7 @@ from .network import (
     get_network_snapshot,
     probe_tcp_port,
 )
+from .trust import ALLOW, BLOCK, CANCEL, TrustGate, short_id
 from .usb_watcher import UsbAutoActivator
 from .vpn_route import VpnRouteManager, is_admin
 from .wifidirect import WiFiDirectHost
@@ -48,9 +49,13 @@ class DirectAdbController:
 
         self.route_mgr = VpnRouteManager()
         self.usb_watcher = UsbAutoActivator(self.adb, port=adb_port, on_log=log)
+        self.trust = TrustGate(on_prompt=self._prompt_phone)
+        self._prompt_lock = threading.Lock()
         self.beacon_listener = UdpBeaconListener(
             on_discovered=self._handle_discovered_phone,
             on_log=log,
+            pc_id=self.trust.pc_id,
+            is_blocked=self.trust.is_blocked,
         )
         self.wfd_host: Optional[WiFiDirectHost] = None
 
@@ -86,8 +91,23 @@ class DirectAdbController:
             ok, msg = self.route_mgr.ensure_direct_route(target_ip, adapter.if_index)
             log(f"[路由] {'✅ ' if ok else '⚠️ '}{msg}")
 
+    def _prompt_phone(self, phone: DiscoveredPhone, respond) -> None:
+        def _ask() -> None:
+            with self._prompt_lock:
+                num = f"，手机编号 {short_id(phone.device_id)}" if phone.source == "beacon" and phone.device_id else ""
+                print(f"\n是否允许连接这台手机？ {phone.model or '未知型号'} ({phone.ip}){num}", flush=True)
+                try:
+                    ans = input("  y=允许  n=取消  b=拉黑 > ").strip().lower()
+                except (EOFError, OSError):
+                    ans = "n"
+                respond({"y": ALLOW, "b": BLOCK}.get(ans, CANCEL))
+
+        threading.Thread(target=_ask, daemon=True).start()
+
     def _handle_discovered_phone(self, phone: DiscoveredPhone) -> None:
         target = f"{phone.ip}:{phone.adb_port}"
+        if not self.trust.authorize(phone):
+            return
         with self._connect_lock:
             # 若伴侣 App 带了 Android 11+ 系统无线调试配对码，先配对
             if phone.pair_port and phone.pair_code:

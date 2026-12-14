@@ -3,7 +3,6 @@ package com.directadb.companion
 import android.Manifest
 import android.app.Activity
 import android.app.AlertDialog
-import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -33,11 +32,13 @@ class MainActivity : Activity() {
     private val uiHandler = Handler(Looper.getMainLooper())
     private var beaconSender: BeaconSender? = null
     private var broadcasting = false
-    private var cloudClient: CloudTunnelClient? = null
-    private var cloudRunning = false
     private var p2pManager: P2pDirectManager? = null
     private var p2pConnected = false
     private var p2pActive = false
+    private var pcConfirmDialog: AlertDialog? = null
+    private lateinit var trust: TrustStore
+    private val declinedPcs = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+    private val confirmOpen = java.util.concurrent.atomic.AtomicBoolean(false)
 
     private var nsdManager: NsdManager? = null
     private var discoveryListener: NsdManager.DiscoveryListener? = null
@@ -55,7 +56,6 @@ class MainActivity : Activity() {
     @Volatile
     private var lanSharing: Boolean = false
     @Volatile
-    private var cloudConnected: Boolean = false
 
     private lateinit var tvConnBadge: TextView
     private lateinit var btnVersionUpdate: TextView
@@ -64,12 +64,9 @@ class MainActivity : Activity() {
     private lateinit var etAdbPort: EditText
     private lateinit var etPairPort: EditText
     private lateinit var etPairCode: EditText
-    private lateinit var etCloudUrl: EditText
     private lateinit var btnOneClick: Button
     private lateinit var btnP2pDirect: Button
     private lateinit var tvP2pStatus: TextView
-    private lateinit var btnCloudToggle: Button
-    private lateinit var tvCloudStatus: TextView
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -98,24 +95,23 @@ class MainActivity : Activity() {
         etAdbPort = findViewById(R.id.etAdbPort)
         etPairPort = findViewById(R.id.etPairPort)
         etPairCode = findViewById(R.id.etPairCode)
-        etCloudUrl = findViewById(R.id.etCloudUrl)
         btnOneClick = findViewById(R.id.btnOneClick)
         btnP2pDirect = findViewById(R.id.btnP2pDirect)
         tvP2pStatus = findViewById(R.id.tvP2pStatus)
-        btnCloudToggle = findViewById(R.id.btnCloudToggle)
-        tvCloudStatus = findViewById(R.id.tvCloudStatus)
 
         val currentVer = try {
-            packageManager.getPackageInfo(packageName, 0).versionName ?: "0.4.2"
+            packageManager.getPackageInfo(packageName, 0).versionName ?: "0.4.4"
         } catch (_: Exception) {
-            "0.4.2"
+            "0.4.4"
         }
         btnVersionUpdate.text = "无线ADB v$currentVer"
         btnVersionUpdate.setOnClickListener {
             checkAppUpdate(currentVer)
         }
 
-        p2pManager = P2pDirectManager(this) { connected, ip, statusText ->
+        trust = TrustStore(this)
+        findViewById<Button>(R.id.btnTrustList).setOnClickListener { showTrustList() }
+        p2pManager = P2pDirectManager(this, trust, { name, address -> confirmP2pPeer(name, address) }) { connected, ip, statusText ->
             p2pConnected = connected
             if (!connected && !statusText.startsWith("正在") && !statusText.contains("握手成功") && !statusText.contains("自动重连")) {
                 p2pActive = false
@@ -144,39 +140,8 @@ class MainActivity : Activity() {
             }
         }
 
-        val prefs = getSharedPreferences("direct_adb_prefs", Context.MODE_PRIVATE)
-        etCloudUrl.setText(prefs.getString("cloud_url", "") ?: "")
-
-        findViewById<Button>(R.id.btnCloudPaste).setOnClickListener {
-            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-            val clipText = cm?.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(this)?.toString()?.trim() ?: ""
-            if (clipText.isBlank()) {
-                Toast.makeText(this, "剪贴板为空，请先复制隧道链接", Toast.LENGTH_SHORT).show()
-                return@setOnClickListener
-            }
-            val normalized = clipText
-                .replace("https://", "wss://", ignoreCase = true)
-                .replace("http://", "ws://", ignoreCase = true)
-                .replace("/open?", "/ws?")
-            etCloudUrl.setText(normalized)
-            prefs.edit().putString("cloud_url", normalized).apply()
-            stopCloudTunnel()
-            startCloudTunnel(normalized)
-        }
-
-        btnCloudToggle.setOnClickListener {
-            if (cloudRunning) {
-                stopCloudTunnel()
-            } else {
-                val url = etCloudUrl.text.toString().trim()
-                if (url.isBlank()) {
-                    Toast.makeText(this, "请先粘贴电脑端「跨网隧道」生成的 wss:// 地址", Toast.LENGTH_LONG).show()
-                    return@setOnClickListener
-                }
-                prefs.edit().putString("cloud_url", url).apply()
-                startCloudTunnel(url)
-            }
-        }
+        // 清理旧版本遗留的隧道地址（内含访问令牌）
+        getSharedPreferences("direct_adb_prefs", Context.MODE_PRIVATE).edit().remove("cloud_url").apply()
 
         btnOneClick.setOnClickListener {
             if (broadcasting) {
@@ -222,31 +187,6 @@ class MainActivity : Activity() {
         startNsdAutoDetect()
         refreshStatus()
         startOneClick()
-        handleDeepLink(intent)
-    }
-
-    override fun onNewIntent(intent: Intent?) {
-        super.onNewIntent(intent)
-        if (intent != null) {
-            handleDeepLink(intent)
-        }
-    }
-
-    private fun handleDeepLink(intent: Intent) {
-        val data = intent.data ?: return
-        if (data.scheme == "directadb" && data.host == "connect") {
-            val wss = data.getQueryParameter("wss")?.trim()
-            if (!wss.isNullOrBlank()) {
-                etCloudUrl.setText(wss)
-                getSharedPreferences("direct_adb_prefs", Context.MODE_PRIVATE)
-                    .edit()
-                    .putString("cloud_url", wss)
-                    .apply()
-                stopCloudTunnel()
-                startCloudTunnel(wss)
-                Toast.makeText(this, "已通过扫码自动连接跨网隧道", Toast.LENGTH_SHORT).show()
-            }
-        }
     }
 
     private fun checkAppUpdate(currentVer: String) {
@@ -325,8 +265,8 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
+        pcConfirmDialog?.dismiss()
         p2pManager?.release()
-        stopCloudTunnel()
         stopBeacon()
         stopNsdAutoDetect()
         unregisterWifiCallback()
@@ -362,7 +302,80 @@ class MainActivity : Activity() {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
     }
 
+    /** 在信标线程调用：已知电脑直接给结论，未知电脑弹框询问。 */
+    private fun decidePc(pcId: String, name: String, ip: String): Trust {
+        val key = TrustStore.pcKey(pcId)
+        if (trust.isBlocked(key, name) || pcId in declinedPcs) return Trust.DENY
+        if (trust.isTrusted(key)) return Trust.ALLOW
+        if (ip == "192.168.137.1" && p2pConnected && trust.hasTrustedP2p(name)) {
+            trust.allow(key, name) // 刚在 P2P 确认框里允许过的同一台电脑，不重复询问
+            return Trust.ALLOW
+        }
+        if (confirmOpen.compareAndSet(false, true)) {
+            uiHandler.post {
+                askPc(name, "地址：$ip",
+                    onAllow = { trust.allow(key, name) },
+                    onCancel = { declinedPcs.add(pcId) },
+                    onBlock = { trust.block(key, name) })
+            }
+        }
+        return Trust.PENDING
+    }
+
+    private fun confirmP2pPeer(name: String, address: String) {
+        val key = TrustStore.p2pKey(address)
+        confirmOpen.set(true)
+        uiHandler.post {
+            askPc(name, "P2P 地址：$address",
+                onAllow = { trust.allow(key, name); startP2pConnect() },
+                onCancel = { p2pManager?.declinePeer(address) },
+                onBlock = { trust.block(key, name); p2pManager?.disconnect() })
+        }
+    }
+
+    private fun askPc(name: String, detail: String, onAllow: () -> Unit, onCancel: () -> Unit, onBlock: () -> Unit) {
+        pcConfirmDialog?.dismiss()
+        if (isFinishing || isDestroyed) {
+            confirmOpen.set(false)
+            return
+        }
+        confirmOpen.set(true)
+        pcConfirmDialog = AlertDialog.Builder(this)
+            .setTitle("是否允许连接这台电脑？")
+            .setMessage(
+                "电脑名称：$name\n$detail\n本机编号：${trust.shortId}（电脑弹窗上应显示相同编号）\n\n" +
+                    "允许后，这台电脑可以通过 ADB 控制本机。如果不是你自己的电脑，请取消或拉黑。"
+            )
+            .setPositiveButton("允许连接") { _, _ -> onAllow() }
+            .setNegativeButton("取消") { _, _ -> onCancel() }
+            .setNeutralButton("拉黑") { _, _ -> onBlock() }
+            .setOnCancelListener { onCancel() }
+            .create().apply {
+                setCanceledOnTouchOutside(false)
+                setOnDismissListener { if (pcConfirmDialog === this) confirmOpen.set(false) }
+                show()
+            }
+    }
+
+    private fun showTrustList() {
+        val items = trust.list()
+        if (items.isEmpty()) {
+            Toast.makeText(this, "还没有允许或拉黑过任何电脑", Toast.LENGTH_SHORT).show()
+            return
+        }
+        AlertDialog.Builder(this)
+            .setTitle("点击可移除，下次会重新询问")
+            .setItems(items.map { (name, blocked) -> (if (blocked) "⛔ 已拉黑  " else "✅ 已允许  ") + name }.toTypedArray()) { _, i ->
+                trust.forget(items[i].first)
+                declinedPcs.clear()
+                Toast.makeText(this, "已移除 ${items[i].first}", Toast.LENGTH_SHORT).show()
+            }
+            .setNegativeButton("关闭", null)
+            .show()
+    }
+
     private fun startP2pConnect() {
+        declinedPcs.clear()
         p2pActive = true
         btnP2pDirect.text = "■ 取消 P2P 副卡连接"
         p2pManager?.connect("DIRECT-P2-DirectADB", "DirectADB88")
@@ -372,11 +385,6 @@ class MainActivity : Activity() {
     private fun updateConnectionBadge() {
         tvConnBadge.visibility = View.VISIBLE
         when {
-            cloudConnected -> {
-                tvConnBadge.text = "✅ 已连接 · 🌍跨网"
-                tvConnBadge.setTextColor(0xFF15803D.toInt())
-                tvConnBadge.setBackgroundResource(R.drawable.bg_badge_connected)
-            }
             lanConnected -> {
                 val extra = if (p2pConnected) " · 📡P2P副卡" else if (lanSharing) " · 🌐联网" else " · 📶直连"
                 tvConnBadge.text = "✅ 已连接$extra"
@@ -388,7 +396,7 @@ class MainActivity : Activity() {
                 tvConnBadge.setTextColor(0xFF15803D.toInt())
                 tvConnBadge.setBackgroundResource(R.drawable.bg_badge_connected)
             }
-            cloudRunning || broadcasting || p2pActive -> {
+            broadcasting || p2pActive -> {
                 tvConnBadge.text = "⏳ 正在连接..."
                 tvConnBadge.setTextColor(0xFFB45309.toInt())
                 tvConnBadge.setBackgroundResource(R.drawable.bg_badge_connecting)
@@ -399,37 +407,6 @@ class MainActivity : Activity() {
                 tvConnBadge.setBackgroundResource(R.drawable.bg_badge_disconnected)
             }
         }
-    }
-
-    private fun startCloudTunnel(url: String) {
-        if (cloudRunning) return
-        cloudRunning = true
-        cloudConnected = false
-        btnCloudToggle.text = "■ 断开跨网隧道"
-        btnCloudToggle.setBackgroundResource(R.drawable.bg_btn_danger)
-        updateConnectionBadge()
-        cloudClient = CloudTunnelClient(
-            wssUrl = url,
-            adbPortProvider = { resolveActivePort() },
-            onState = { connected, text ->
-                cloudConnected = connected
-                uiHandler.post {
-                    tvCloudStatus.text = text
-                    updateConnectionBadge()
-                }
-            }
-        ).also { it.start() }
-    }
-
-    private fun stopCloudTunnel() {
-        cloudClient?.stop()
-        cloudClient = null
-        cloudRunning = false
-        cloudConnected = false
-        btnCloudToggle.text = "🌍 连接跨网隧道"
-        btnCloudToggle.setBackgroundResource(R.drawable.bg_btn_primary)
-        tvCloudStatus.text = "未连接（手机用 5G / 任意 Wi-Fi 均可直连电脑）"
-        updateConnectionBadge()
     }
 
     /**
@@ -556,7 +533,10 @@ class MainActivity : Activity() {
 
     private fun startOneClick() {
         if (broadcasting) return
+        declinedPcs.clear()
         beaconSender = BeaconSender(
+            deviceId = trust.deviceId,
+            decide = ::decidePc,
             adbPortProvider = { resolveActivePort() },
             pairPortProvider = { etPairPort.text.toString().toIntOrNull() ?: 0 },
             pairCodeProvider = { etPairCode.text.toString().trim() },
