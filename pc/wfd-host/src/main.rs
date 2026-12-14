@@ -6,11 +6,18 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use windows::core::HSTRING;
+use windows::Devices::Enumeration::{
+    DeviceInformation, DeviceInformationCustomPairing, DevicePairingKinds,
+    DevicePairingProtectionLevel, DevicePairingRequestedEventArgs, DevicePairingResultStatus,
+};
 use windows::Devices::WiFiDirect::{
     WiFiDirectAdvertisementListenStateDiscoverability,
     WiFiDirectAdvertisementPublisher,
     WiFiDirectAdvertisementPublisherStatus,
+    WiFiDirectConfigurationMethod,
     WiFiDirectConnectionListener,
+    WiFiDirectConnectionParameters,
+    WiFiDirectConnectionRequest,
     WiFiDirectConnectionRequestedEventArgs,
     WiFiDirectDevice,
 };
@@ -77,6 +84,106 @@ fn main() {
     }
 }
 
+/// 从设备编号里取出 MAC（形如 aa:bb:cc:dd:ee:ff）。
+fn mac_of(id: &str) -> Option<String> {
+    id.as_bytes()
+        .windows(17)
+        .rev()
+        .find(|w| {
+            w.iter().enumerate().all(|(i, c)| {
+                if i % 3 == 2 { matches!(c, b':' | b'-') } else { c.is_ascii_hexdigit() }
+            })
+        })
+        .map(|w| String::from_utf8_lossy(w).replace('-', ":").to_ascii_lowercase())
+}
+
+/// 这台手机是否已在 Windows 登记过。登记过的可以直接接入，没登记过的需要先配对。
+fn is_registered(id: &str) -> windows::core::Result<bool> {
+    let Some(mac) = mac_of(id) else { return Ok(false) };
+    let known = DeviceInformation::FindAllAsyncAqsFilter(&WiFiDirectDevice::GetDeviceSelector()?)?.get()?;
+    for i in 0..known.Size()? {
+        if mac_of(&known.GetAt(i)?.Id()?.to_string()).as_deref() == Some(mac.as_str()) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// 用按键方式（PBC，与手机端一致）配对，让 Windows 保存这台手机，之后它才能直接重连。
+fn pair_device(info: &DeviceInformation) -> windows::core::Result<String> {
+    let custom = info.Pairing()?.Custom()?;
+    let handler = TypedEventHandler::<DeviceInformationCustomPairing, DevicePairingRequestedEventArgs>::new(
+        |_sender, args| {
+            if let Some(args) = args.as_ref() {
+                args.Accept()?;
+            }
+            Ok(())
+        },
+    );
+    let token = custom.PairingRequested(&handler)?;
+    let result = (|| {
+        let params = WiFiDirectConnectionParameters::new()?;
+        params.SetGroupOwnerIntent(15)?;
+        let methods = params.PreferenceOrderedConfigurationMethods()?;
+        methods.Clear()?;
+        methods.Append(WiFiDirectConfigurationMethod::PushButton)?;
+        let status = custom
+            .PairWithProtectionLevelAndSettingsAsync(
+                DevicePairingKinds::ConfirmOnly,
+                DevicePairingProtectionLevel::Default,
+                &params,
+            )?
+            .get()?
+            .Status()?;
+        Ok(match status {
+            DevicePairingResultStatus::Paired => "Paired".to_string(),
+            DevicePairingResultStatus::AlreadyPaired => "AlreadyPaired".to_string(),
+            other => format!("Failed({})", other.0),
+        })
+    })();
+    let _ = custom.RemovePairingRequested(token);
+    result
+}
+
+fn handle_request(req: WiFiDirectConnectionRequest, devices: Arc<Mutex<Vec<WiFiDirectDevice>>>) {
+    let fail = |step: &str, e: windows::core::Error| {
+        emit("PEER_FAILED", &[("step", step.to_string()), ("message", e.to_string())]);
+    };
+    let info = match req.DeviceInformation() {
+        Ok(v) => v,
+        Err(e) => return fail("info", e),
+    };
+    let id = match info.Id() {
+        Ok(v) => v,
+        Err(e) => return fail("id", e),
+    };
+    let name = info.Name().map(|s| s.to_string()).unwrap_or_default();
+    let registered = is_registered(&id.to_string()).unwrap_or(false);
+    emit(
+        "PEER_REQUEST",
+        &[("name", name.clone()), ("registered", registered.to_string())],
+    );
+
+    if !registered {
+        match pair_device(&info) {
+            Ok(status) => emit("PEER_PAIRING", &[("name", name.clone()), ("status", status)]),
+            Err(e) => fail("pair", e),
+        }
+        // 配对不成也继续：手机用主 Wi-Fi 连热点时本来就不需要配对
+    }
+
+    match WiFiDirectDevice::FromIdAsync(&id).and_then(|op| op.get()) {
+        Ok(dev) => {
+            emit("PEER_CONNECTED", &[("name", name)]);
+            if let Ok(mut list) = devices.lock() {
+                list.push(dev);
+            }
+        }
+        Err(e) => fail("connect", e),
+    }
+    drop(req); // 请求对象必须保留到这里，提前释放等于拒绝连接
+}
+
 fn run_host(ssid: &str, password: &str) -> Result<(), String> {
     let publisher = WiFiDirectAdvertisementPublisher::new().map_err(|e| e.to_string())?;
     let listener = WiFiDirectConnectionListener::new().map_err(|e| e.to_string())?;
@@ -86,22 +193,13 @@ fn run_host(ssid: &str, password: &str) -> Result<(), String> {
     let handler = TypedEventHandler::<WiFiDirectConnectionListener, WiFiDirectConnectionRequestedEventArgs>::new(
         move |_sender, args| {
             if let Some(args) = args.as_ref() {
-                if let Ok(req) = args.GetConnectionRequest() {
-                    if let Ok(info) = req.DeviceInformation() {
-                        let name = info.Name().map(|s| s.to_string()).unwrap_or_default();
-                        let id = info.Id().ok();
-                        emit("PEER_REQUEST", &[("name", name)]);
-                        if let Some(id) = id {
-                            if let Ok(op) = WiFiDirectDevice::FromIdAsync(&id) {
-                                if let Ok(dev) = op.get() {
-                                    emit("PEER_CONNECTED", &[]);
-                                    if let Ok(mut list) = connected_devices_cb.lock() {
-                                        list.push(dev);
-                                    }
-                                }
-                            }
-                        }
+                match args.GetConnectionRequest() {
+                    Ok(req) => {
+                        // 配对可能要几秒，放到独立线程，避免挡住其他手机的请求
+                        let devices = Arc::clone(&connected_devices_cb);
+                        thread::spawn(move || handle_request(req, devices));
                     }
+                    Err(e) => emit("PEER_FAILED", &[("step", "request".into()), ("message", e.to_string())]),
                 }
             }
             Ok(())
@@ -208,4 +306,20 @@ fn run_host(ssid: &str, password: &str) -> Result<(), String> {
     let _ = publisher.Stop();
     emit("STOPPED", &[]);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::mac_of;
+
+    #[test]
+    fn mac_from_both_id_formats() {
+        let want = Some("02:aa:bb:cc:dd:ee".to_string());
+        assert_eq!(mac_of("WiFiDirect#02:AA:BB:CC:DD:EE"), want);
+        assert_eq!(
+            mac_of(r"\\?\SWD#WiFiDirect#02:AA:BB:CC:DD:EE#{439b20af-8955-405b-99f0-a62af0c68d43}"),
+            want
+        );
+        assert_eq!(mac_of("WiFiDirect#none"), None);
+    }
 }

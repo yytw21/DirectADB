@@ -758,6 +758,7 @@ class DirectAdbApp(tk.Tk):
                 self.wfd_host = WiFiDirectHost(
                     ssid=self.var_ssid.get().strip() or DEFAULT_WFD_SSID,
                     password=self.var_pass.get().strip() or DEFAULT_WFD_PASS,
+                    on_event=self._on_wfd_event,
                 )
                 try:
                     info = self.wfd_host.start()
@@ -797,6 +798,25 @@ class DirectAdbApp(tk.Tk):
             b.configure(state="normal")
         self.btn_stop.configure(state="disabled")
         self.btn_oneclick.configure(text="⚡ 一键启动并发直连", bg=ACCENT_BLUE, activebackground=ACCENT_BLUE_HOVER)
+
+    def _on_wfd_event(self, evt: dict) -> None:
+        """记录副卡连接过程；失败时在界面上说明，避免只看到手机一直等待。"""
+        shown = {k: v for k, v in evt.items() if k != "password"}
+        try:
+            log = Path.home() / ".direct_adb_wfd.log"
+            mode = "a" if not log.exists() or log.stat().st_size < 200_000 else "w"
+            with log.open(mode, encoding="utf-8") as f:
+                f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {json.dumps(shown, ensure_ascii=False)}\n")
+        except OSError:
+            pass
+        etype, name = evt.get("type"), evt.get("name") or "手机"
+        if etype == "PEER_PAIRING":
+            ok = evt.get("status") in ("Paired", "AlreadyPaired")
+            self._set_hint(f"✅ {name} 副卡配对成功" if ok else f"⚠️ {name} 副卡配对未成功: {evt.get('status')}")
+        elif etype == "PEER_CONNECTED":
+            self._set_hint(f"✅ {name} 副卡已接入，正在等待 ADB")
+        elif etype == "PEER_FAILED":
+            self._set_hint(f"⚠️ 副卡连接失败（{evt.get('step')}）: {evt.get('message')}")
 
     def stop_service(self) -> None:
         self._running = False

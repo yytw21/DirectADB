@@ -9,6 +9,7 @@ windows = { version = "0.58", features = [
     "Devices_Enumeration",
     "Security_Credentials",
     "Foundation",
+    "Foundation_Collections",
 ] }
 
 [profile.release]

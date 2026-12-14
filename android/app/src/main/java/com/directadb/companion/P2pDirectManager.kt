@@ -344,7 +344,7 @@ class P2pDirectManager(
         connectingInProgress = true
         mgr.connect(ch, config, object : WifiP2pManager.ActionListener {
             override fun onSuccess() {
-                onState(false, "", "P2P 副卡握手成功，等待分配调试 IP...")
+                onState(false, "", "正在等待电脑响应（还没连上）...")
                 val timeoutTask = Runnable {
                     connectingInProgress = false
                     if (findP2pIp().isEmpty() && !userDisconnected) {
