@@ -161,7 +161,7 @@ class WiFiDirectHost:
                     self._proc.stdin.write("stop\n")
                     self._proc.stdin.flush()
                     self._proc.stdin.close()
-                self._proc.wait(timeout=2.5)
+                self._proc.wait(timeout=4.0)
             except Exception:
                 try:
                     self._proc.terminate()

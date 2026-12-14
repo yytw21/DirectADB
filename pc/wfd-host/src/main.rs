@@ -205,7 +205,7 @@ fn run_host(ssid: &str, password: &str) -> Result<(), String> {
             Ok(())
         },
     );
-    let _token = listener.ConnectionRequested(&handler).map_err(|e| e.to_string())?;
+    let token = listener.ConnectionRequested(&handler).map_err(|e| e.to_string())?;
     let adv = publisher.Advertisement().map_err(|e| e.to_string())?;
     adv.SetIsAutonomousGroupOwnerEnabled(true)
         .map_err(|e| e.to_string())?;
@@ -303,7 +303,26 @@ fn run_host(ssid: &str, password: &str) -> Result<(), String> {
         }
     }
 
+    let _ = listener.RemoveConnectionRequested(token);
+    if let Ok(mut list) = connected_devices.lock() {
+        for dev in list.drain(..) {
+            let _ = dev.Close();
+        }
+    }
+    drop(listener);
     let _ = publisher.Stop();
+    let stop_deadline = Instant::now() + Duration::from_millis(1800);
+    while Instant::now() < stop_deadline {
+        if let Ok(st) = publisher.Status() {
+            if st == WiFiDirectAdvertisementPublisherStatus::Stopped
+                || st == WiFiDirectAdvertisementPublisherStatus::Aborted
+            {
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(80));
+    }
+    thread::sleep(Duration::from_millis(150));
     emit("STOPPED", &[]);
     Ok(())
 }
