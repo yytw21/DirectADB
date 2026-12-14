@@ -63,6 +63,14 @@ class UsbAutoActivator:
 
     def _activate_device(self, dev: AdbDevice) -> None:
         label = f"{dev.model} ({dev.serial})" if dev.model else dev.serial
+        # adb tcpip 会重启手机 adbd，USB 随之短暂消失再出现；已激活的不能再执行，否则会无限循环重启
+        code, out, _ = self.adb.run(["-s", dev.serial, "shell", "getprop", "service.adb.tcp.port"], timeout=4.0)
+        if code != 0:
+            return  # 设备尚未就绪，下一轮再试
+        if out.strip() == str(self.port):
+            self._activated_serials.add(dev.serial)
+            self.on_log(f"[USB激活] ✅ {label} 的 tcpip {self.port} 已处于激活状态，可以拔掉数据线。")
+            return
         self.on_log(f"[USB激活] 检测到新插入设备 {label}，正在激活 tcpip {self.port}...")
         ok, msg = self.adb.enable_tcpip(dev.serial, self.port)
         if ok:
