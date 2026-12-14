@@ -204,7 +204,7 @@ class P2pDirectManager(
                             queryP2pIpAndNotify()
                         } else if (!pendingPeerConnect && !connectingInProgress && !awaitingConfirm) {
                             stopKeepalive()
-                            if (wasConnected && !userDisconnected && pendingSsid.isNotEmpty() && reconnectAttempts < 6) {
+                            if (wasConnected && !userDisconnected && pendingSsid.isNotEmpty() && reconnectAttempts < MAX_RECONNECT_ATTEMPTS) {
                                 scheduleAutoReconnect()
                             } else {
                                 onState(false, "", "P2P 副卡未连接")
@@ -271,7 +271,7 @@ class P2pDirectManager(
 
         ensureReceiver()
         if (isAutoReconnect) {
-            onState(false, "", "P2P 副卡断开，正在自动重连 ($reconnectAttempts/6)...")
+            onState(false, "", "P2P 副卡断开，正在自动重连 ($reconnectAttempts/$MAX_RECONNECT_ATTEMPTS)...")
         } else {
             onState(false, "", "正在通过 P2P 副卡连接 $ssid ...")
         }
@@ -297,7 +297,10 @@ class P2pDirectManager(
         if (reconnectScheduled || userDisconnected || findP2pIp().isNotEmpty()) return
         reconnectScheduled = true
         reconnectAttempts += 1
-        onState(false, "", "P2P 副卡断开，2.5 秒后自动重连 ($reconnectAttempts/6)...")
+        // 前 6 次每 2.5 秒快连；第 7~24 次每 15 秒慢扫（覆盖电脑重启约 5 分钟窗口）
+        val delayMs = if (reconnectAttempts <= 6) 2500L else 15_000L
+        val delaySec = if (delayMs == 2500L) "2.5" else "15"
+        onState(false, "", "P2P 副卡断开，${delaySec} 秒后自动重连 ($reconnectAttempts/$MAX_RECONNECT_ATTEMPTS)...")
         val task = Runnable {
             reconnectScheduled = false
             autoReconnectRunnable = null
@@ -307,7 +310,7 @@ class P2pDirectManager(
             }
         }
         autoReconnectRunnable = task
-        mainHandler.postDelayed(task, 2500L)
+        mainHandler.postDelayed(task, delayMs)
     }
 
     @SuppressLint("MissingPermission")
@@ -444,7 +447,7 @@ class P2pDirectManager(
                             mgr.cancelConnect(ch, null)
                         } catch (_: Exception) {
                         }
-                        if (reconnectAttempts < 6) {
+                        if (reconnectAttempts < MAX_RECONNECT_ATTEMPTS) {
                             wasConnected = true
                             scheduleAutoReconnect()
                         } else {
@@ -626,5 +629,7 @@ class P2pDirectManager(
         /** 搜索电脑的超时窗口（12 秒内每 3.5 秒全信道补扫一次，搜到立即连接）。 */
         private const val DISCOVERY_TIMEOUT_MS = 12_000L
         private const val DISCOVERY_RESCAN_MS = 3_500L
+        /** 前 6 次快连 + 18 次每 15 秒慢扫，总计覆盖 ~5 分钟电脑重启窗口。 */
+        private const val MAX_RECONNECT_ATTEMPTS = 24
     }
 }

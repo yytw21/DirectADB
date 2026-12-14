@@ -80,13 +80,17 @@ object CompanionHelper {
         return if (savedMac.isNotEmpty()) BoundCompanion(savedMac, savedName.ifBlank { savedMac }) else null
     }
 
-    fun ensureObservingPresence(context: Context) {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return
-        val bound = getBoundCompanion(context) ?: return
-        val cdm = context.getSystemService(Context.COMPANION_DEVICE_SERVICE) as? CompanionDeviceManager ?: return
-        try {
+    fun ensureObservingPresence(context: Context): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return false
+        val bound = getBoundCompanion(context) ?: return false
+        val cdm = context.getSystemService(Context.COMPANION_DEVICE_SERVICE) as? CompanionDeviceManager ?: return false
+        return try {
             cdm.startObservingDevicePresence(bound.mac)
-        } catch (_: Throwable) {
+            android.util.Log.d("CompanionHelper", "startObservingDevicePresence OK for ${bound.name} (${bound.mac})")
+            true
+        } catch (t: Throwable) {
+            android.util.Log.w("CompanionHelper", "startObservingDevicePresence failed for ${bound.mac}: ${t.message}")
+            false
         }
     }
 
