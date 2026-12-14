@@ -56,6 +56,21 @@ class UsbWatcherTest(unittest.TestCase):
         poll(adb)
         self.assertEqual(adb.tcpip_calls, 0)
 
+    def test_hyperos_empty_prop_no_restart_loop(self):
+        """即使 getprop service.adb.tcp.port 始终为空且 adbd 重启导致 USB 短暂消失，也不应循环执行 tcpip。"""
+        adb = FakeAdb("")
+        orig_enable = adb.enable_tcpip
+
+        def enable_without_prop(serial, port):
+            res = orig_enable(serial, port)
+            adb.port = ""  # 模拟 HyperOS 激活后属性仍返回空字符串
+            adb.gone = 2
+            return res
+
+        adb.enable_tcpip = enable_without_prop
+        poll(adb, rounds=8)
+        self.assertEqual(adb.tcpip_calls, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

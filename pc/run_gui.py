@@ -11,15 +11,17 @@ import sys
 def _close_previous_gui_instances() -> None:
     my_pid = os.getpid()
     ps = (
-        "Get-CimInstance Win32_Process -Filter \"Name='pythonw.exe' OR Name='python.exe'\" | "
-        f"Where-Object {{ $_.ProcessId -ne {my_pid} -and $_.CommandLine -like '*run_gui.py*' }} | "
-        "ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"
+        f"$old = @(Get-CimInstance Win32_Process -Filter \"Name='pythonw.exe' OR Name='python.exe'\" | "
+        f"Where-Object {{ $_.ProcessId -ne {my_pid} -and $_.CommandLine -like '*run_gui.py*' }}); "
+        "foreach ($p in $old) { taskkill /PID $p.ProcessId | Out-Null }; "
+        "if ($old.Count -gt 0) { Start-Sleep -Milliseconds 2200 }; "
+        "foreach ($p in $old) { Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue }"
     )
     try:
         subprocess.run(
             ["powershell.exe", "-NoProfile", "-Command", ps],
             capture_output=True,
-            timeout=4.0,
+            timeout=6.0,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
     except Exception:

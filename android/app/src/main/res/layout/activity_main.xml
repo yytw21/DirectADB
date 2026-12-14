@@ -213,9 +213,32 @@
             android:padding="14dp">
 
             <Button
+                android:id="@+id/btnCompanionBind"
+                android:layout_width="match_parent"
+                android:layout_height="46dp"
+                android:background="@drawable/bg_btn_secondary"
+                android:stateListAnimator="@null"
+                android:text="🔗 绑定电脑蓝牙伴侣（防杀后台 / 靠近自动连）"
+                android:textColor="#0E74CC"
+                android:textSize="13sp"
+                android:textStyle="bold" />
+
+            <Button
+                android:id="@+id/btnBatteryOpt"
+                android:layout_width="match_parent"
+                android:layout_height="44dp"
+                android:layout_marginTop="8dp"
+                android:background="@drawable/bg_btn_secondary"
+                android:stateListAnimator="@null"
+                android:text="🔋 开启后台无限制省电豁免（切应用不断连）"
+                android:textColor="#0F172A"
+                android:textSize="13sp" />
+
+            <Button
                 android:id="@+id/btnRefresh"
                 android:layout_width="match_parent"
                 android:layout_height="46dp"
+                android:layout_marginTop="8dp"
                 android:background="@drawable/bg_btn_secondary"
                 android:stateListAnimator="@null"
                 android:text="🔄 刷新本机 IP 与 ADB 状态"

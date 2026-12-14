@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import json
+import socket
 import sys
 import threading
 import time
@@ -86,6 +87,7 @@ class DirectAdbApp(tk.Tk):
         self._last_ip_attempt: Dict[str, float] = {}
         self._devices_cache: list[AdbDevice] = []
         self._device_ips = DeviceIpIndex()
+        self._refresh_in_progress = False
         self._history: Dict[str, int] = self._load_history()
 
         self.var_mode_status = tk.StringVar(value="待机中 · 点击左侧按钮一键连接手机")
@@ -461,13 +463,17 @@ class DirectAdbApp(tk.Tk):
         return cleaned
 
     def refresh_devices(self) -> None:
-        if not self.adb:
+        if not self.adb or self._refresh_in_progress:
             return
+        self._refresh_in_progress = True
 
         def _task() -> None:
-            raw_devs = self.adb.list_devices()
-            devs = self._deduplicate_and_clean_devices(raw_devs)
-            self.after(0, lambda: self._render_devices(devs))
+            try:
+                raw_devs = self.adb.list_devices()
+                devs = self._deduplicate_and_clean_devices(raw_devs)
+                self.after(0, lambda: self._render_devices(devs))
+            finally:
+                self._refresh_in_progress = False
 
         threading.Thread(target=_task, daemon=True).start()
 
@@ -726,7 +732,7 @@ class DirectAdbApp(tk.Tk):
                 wfd = cur.active_wifidirect
                 if wfd and wfd.if_index:
                     for ip in get_arp_neighbors(wfd.if_index):
-                        if ip == wfd.ipv4 or self._worker_stop.is_set():
+                        if ip == wfd.ipv4 or self._worker_stop.is_set() or self._check_ip_connected(ip)[0]:
                             continue
                         if probe_tcp_port(ip, port, timeout=0.3):
                             self._handle_discovered_phone(DiscoveredPhone(ip=ip, adb_port=port, source="并发直连"))
@@ -744,9 +750,11 @@ class DirectAdbApp(tk.Tk):
             self.after(0, lambda: self.var_wfd_info.set("Wi-Fi Direct: 已跳过（手机热点直连模式）"))
             while not self._worker_stop.is_set():
                 cur = get_network_snapshot()
-                det = detect_hotspot_phone(cur, adb_port=port)
-                if det and det[2]:
-                    self._handle_discovered_phone(DiscoveredPhone(ip=det[1], adb_port=port, source="hotspot"))
+                wlan = cur.active_wlan
+                if not (wlan and wlan.gateway and self._check_ip_connected(wlan.gateway)[0]):
+                    det = detect_hotspot_phone(cur, adb_port=port)
+                    if det and det[2]:
+                        self._handle_discovered_phone(DiscoveredPhone(ip=det[1], adb_port=port, source="hotspot"))
                 for ip, mport, name in self.adb.mdns_services():
                     self._handle_discovered_phone(DiscoveredPhone(ip=ip, adb_port=mport, source="mDNS无线调试", device_id=f"mdns:{name}"))
                 self._worker_stop.wait(2.5)
@@ -769,28 +777,58 @@ class DirectAdbApp(tk.Tk):
                     self.after(0, lambda: self.var_wfd_info.set("Wi-Fi Direct: 回退至监听模式"))
 
             last_keepalive = time.time()
+            last_wfd_heal = time.time()
             while not self._worker_stop.is_set():
+                now = time.time()
+                # wfd-host.exe 异常退出自动自愈守护
+                if (
+                    self.wfd_host is not None
+                    and not self.wfd_host.is_running()
+                    and not self._worker_stop.is_set()
+                    and (now - last_wfd_heal >= 5.0)
+                ):
+                    last_wfd_heal = now
+                    try:
+                        info = self.wfd_host.start()
+                        self.after(
+                            0,
+                            lambda inf=info: self.var_wfd_info.set(
+                                f"Wi-Fi Direct 已就绪 | SSID: {inf.ssid} | 密码: {inf.password}"
+                            ),
+                        )
+                        self._set_hint("🔄 Wi-Fi Direct 并发通道已自动恢复就绪")
+                    except Exception:
+                        pass
+
                 for ip, mport, name in self.adb.mdns_services():
                     self._handle_discovered_phone(DiscoveredPhone(ip=ip, adb_port=mport, source="mDNS无线调试", device_id=f"mdns:{name}"))
                 cur = get_network_snapshot()
                 wfd = cur.active_wifidirect
                 if wfd and wfd.if_index:
                     for ip in get_arp_neighbors(wfd.if_index):
-                        if ip == wfd.ipv4:
+                        # 已连接的手机严禁再做裸 TCP connect()+close() 端口探测，防止冲击 adbd 导致闪断
+                        if ip == wfd.ipv4 or self._check_ip_connected(ip)[0]:
                             continue
                         if probe_tcp_port(ip, port, timeout=0.35):
                             self._handle_discovered_phone(DiscoveredPhone(ip=ip, adb_port=port, source="wifidirect-arp"))
-                now = time.time()
                 if now - last_keepalive >= 25.0:
                     last_keepalive = now
                     for d in list(self._devices_cache):
                         if d.is_tcp and d.state == "device" and d.serial.startswith("192.168.137."):
-                            ip, _, pstr = d.serial.partition(":")
-                            if pstr.isdigit():
-                                probe_tcp_port(ip, int(pstr), timeout=0.25)
+                            ip, _, _ = d.serial.partition(":")
+                            self._send_udp_keepalive(ip)
                 self._worker_stop.wait(2.5)
 
         self.after(0, self._reset_buttons)
+
+    @staticmethod
+    def _send_udp_keepalive(ip: str) -> None:
+        """发送无害 1 字节 UDP 包唤醒 5GHz Wi-Fi Direct 射频，不触碰手机 adbd:5555 TCP 套接字。"""
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+                s.sendto(b"K", (ip, 37556))
+        except OSError:
+            pass
 
     def _reset_buttons(self) -> None:
         self._running = False
@@ -883,7 +921,9 @@ class DirectAdbApp(tk.Tk):
         self.destroy()
 
 
-def run_gui() -> int:
+def run_gui(autostart: bool = False) -> int:
     app = DirectAdbApp()
+    if autostart or "--autostart" in sys.argv:
+        app.after(500, lambda: app.start_service("direct"))
     app.mainloop()
     return 0

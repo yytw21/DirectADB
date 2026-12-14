@@ -18,6 +18,8 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
+import android.text.Editable
+import android.text.TextWatcher
 import android.view.View
 import android.view.WindowInsets
 import android.widget.Button
@@ -28,36 +30,16 @@ import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
 
-class MainActivity : Activity() {
+class MainActivity : Activity(), ConnectionRuntime.UiBridge {
     private val uiHandler = Handler(Looper.getMainLooper())
-    private var beaconSender: BeaconSender? = null
-    private var broadcasting = false
-    private var p2pManager: P2pDirectManager? = null
-    private var p2pConnected = false
-    private var p2pActive = false
-    @Volatile
-    private var hotspotOnMainWifi = false
+    private lateinit var runtime: ConnectionRuntime
     private var pcConfirmDialog: AlertDialog? = null
-    private lateinit var trust: TrustStore
-    private val declinedPcs = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
-    private val confirmOpen = java.util.concurrent.atomic.AtomicBoolean(false)
 
     private var nsdManager: NsdManager? = null
     private var discoveryListener: NsdManager.DiscoveryListener? = null
     private var connManager: ConnectivityManager? = null
     private var wifiCallback: ConnectivityManager.NetworkCallback? = null
-
-    @Volatile
-    private var detectedPort: Int = 0
-    @Volatile
-    private var detectedSource: String = ""
-    @Volatile
-    private var autoEnableSupported: Boolean = false
-    @Volatile
-    private var lanConnected: Boolean = false
-    @Volatile
-    private var lanSharing: Boolean = false
-    @Volatile
+    private var lastObservedP2pState: Boolean = false
 
     private lateinit var tvConnBadge: TextView
     private lateinit var btnVersionUpdate: TextView
@@ -69,10 +51,13 @@ class MainActivity : Activity() {
     private lateinit var btnOneClick: Button
     private lateinit var btnP2pDirect: Button
     private lateinit var tvP2pStatus: TextView
+    private lateinit var btnCompanionBind: Button
+    private lateinit var btnBatteryOpt: Button
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
+        runtime = ConnectionRuntime.get(this)
 
         val rootScroll = findViewById<View>(R.id.rootScroll)
         val density = resources.displayMetrics.density
@@ -100,6 +85,18 @@ class MainActivity : Activity() {
         btnOneClick = findViewById(R.id.btnOneClick)
         btnP2pDirect = findViewById(R.id.btnP2pDirect)
         tvP2pStatus = findViewById(R.id.tvP2pStatus)
+        btnCompanionBind = findViewById(R.id.btnCompanionBind)
+        btnBatteryOpt = findViewById(R.id.btnBatteryOpt)
+
+        if (runtime.manualAdbPort > 0) {
+            etAdbPort.setText(runtime.manualAdbPort.toString())
+        } else if (runtime.detectedPort > 0) {
+            etAdbPort.setText(runtime.detectedPort.toString())
+        }
+        if (runtime.pairPort > 0) etPairPort.setText(runtime.pairPort.toString())
+        if (runtime.pairCode.isNotEmpty()) etPairCode.setText(runtime.pairCode)
+
+        bindInputWatchers()
 
         val currentVer = try {
             packageManager.getPackageInfo(packageName, 0).versionName ?: "0.4.3"
@@ -111,58 +108,42 @@ class MainActivity : Activity() {
             checkAppUpdate(currentVer)
         }
 
-        trust = TrustStore(this)
         findViewById<Button>(R.id.btnTrustList).setOnClickListener { showTrustList() }
-        p2pManager = P2pDirectManager(this, trust, { name, address -> confirmP2pPeer(name, address) }) { connected, ip, rawText ->
-            // 手机也可能把电脑热点当普通 Wi-Fi 连（占用主网卡 wlan0），这不是 P2P 副卡，要如实显示
-            hotspotOnMainWifi = connected && NetworkHelper.getLocalIpv4List().any { (iface, addr) -> iface == "wlan0" && addr == ip }
-            val statusText = if (hotspotOnMainWifi) {
-                "📶 主 Wi-Fi 已连到电脑热点 ($ip)，未使用 P2P 副卡。想同时连其他 Wi-Fi，请先断开该热点再点上方按钮"
-            } else rawText
-            p2pConnected = connected && !hotspotOnMainWifi
-            if (hotspotOnMainWifi) p2pActive = false
-            if (!connected && !statusText.startsWith("正在") && !statusText.contains("握手成功") && !statusText.contains("自动重连")) {
-                p2pActive = false
-            }
-            uiHandler.post {
-                tvP2pStatus.text = statusText
-                if (p2pConnected) {
-                    btnP2pDirect.text = "■ 断开 P2P 副卡 ($ip)"
-                    refreshStatus()
-                } else if (!p2pActive) {
-                    btnP2pDirect.text = "📡 P2P 副卡直连电脑（不断原网/5G）"
-                }
-                if (hotspotOnMainWifi) refreshStatus()
-                updateConnectionBadge()
-            }
-        }
 
         btnP2pDirect.setOnClickListener {
-            if (p2pActive || p2pConnected) {
-                p2pActive = false
-                p2pConnected = false
-                p2pManager?.disconnect()
-                btnP2pDirect.text = "📡 P2P 副卡直连电脑（不断原网/5G）"
-                updateConnectionBadge()
+            if (runtime.p2pActive || runtime.p2pConnected) {
+                runtime.stopP2pConnect()
             } else {
                 requestP2pPermsAndConnect()
             }
         }
 
-        // 清理旧版本遗留的隧道地址（内含访问令牌）
         getSharedPreferences("direct_adb_prefs", Context.MODE_PRIVATE).edit().remove("cloud_url").apply()
 
         btnOneClick.setOnClickListener {
-            if (broadcasting) {
-                stopBeacon()
+            if (runtime.broadcasting) {
+                runtime.stopBeacon()
             } else {
-                tryAutoEnableWirelessDebugging()
-                startOneClick()
+                runtime.tryAutoEnableWirelessDebugging()
+                runtime.startBeacon()
+            }
+        }
+
+        btnCompanionBind.setOnClickListener {
+            onCompanionButtonClicked()
+        }
+
+        btnBatteryOpt.setOnClickListener {
+            if (CompanionHelper.isIgnoringBatteryOptimizations(this)) {
+                Toast.makeText(this, "✅ 已处于系统后台省电豁免白名单，切到其他应用不会断连", Toast.LENGTH_SHORT).show()
+            } else {
+                CompanionHelper.requestIgnoreBatteryOptimizations(this)
             }
         }
 
         findViewById<Button>(R.id.btnRefresh).setOnClickListener {
-            tryAutoEnableWirelessDebugging()
+            runtime.tryAutoEnableWirelessDebugging()
+            refreshCompanionButtons()
             refreshStatus()
         }
         findViewById<Button>(R.id.btnOpenWifi).setOnClickListener {
@@ -177,13 +158,13 @@ class MainActivity : Activity() {
         }
         findViewById<Button>(R.id.btnRootEnable).setOnClickListener {
             Thread {
-                val port = resolveActivePort()
+                val port = runtime.resolveActivePort()
                 val (ok, msg) = NetworkHelper.enableTcpipWithRoot(port)
                 uiHandler.post {
                     Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
                     if (ok) {
-                        detectedPort = port
-                        detectedSource = "tcpip $port"
+                        runtime.detectedPort = port
+                        runtime.detectedSource = "tcpip $port"
                         etAdbPort.setText(port.toString())
                         refreshStatus()
                     }
@@ -191,11 +172,196 @@ class MainActivity : Activity() {
             }.start()
         }
 
-        tryAutoEnableWirelessDebugging()
+        runtime.attachUi(this)
+        runtime.tryAutoEnableWirelessDebugging()
+        CompanionHelper.ensureObservingPresence(this)
+        refreshCompanionButtons()
         registerWifiAutoEnableCallback()
         startNsdAutoDetect()
         refreshStatus()
-        startOneClick()
+        if (!runtime.broadcasting) {
+            runtime.startBeacon()
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        runtime.attachUi(this)
+        CompanionHelper.ensureObservingPresence(this)
+        refreshCompanionButtons()
+        refreshStatus()
+    }
+
+    override fun onDestroy() {
+        pcConfirmDialog?.dismiss()
+        // 只解绑界面，不销毁后台 P2P 副卡和信标连接，方便用户切去刷其他应用时不断连
+        runtime.detachUi(this)
+        stopNsdAutoDetect()
+        unregisterWifiCallback()
+        super.onDestroy()
+    }
+
+    private fun bindInputWatchers() {
+        etAdbPort.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+            override fun afterTextChanged(s: Editable?) {
+                runtime.manualAdbPort = s?.toString()?.trim()?.toIntOrNull() ?: 0
+            }
+        })
+        etPairPort.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+            override fun afterTextChanged(s: Editable?) {
+                runtime.pairPort = s?.toString()?.trim()?.toIntOrNull() ?: 0
+            }
+        })
+        etPairCode.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+            override fun afterTextChanged(s: Editable?) {
+                runtime.pairCode = s?.toString()?.trim().orEmpty()
+            }
+        })
+    }
+
+    override fun onRuntimeStateChanged() {
+        tvP2pStatus.text = runtime.p2pStatusText
+        btnP2pDirect.text = when {
+            runtime.p2pConnected -> "■ 断开 P2P 副卡 (${runtime.p2pIp})"
+            runtime.p2pActive -> "■ 取消 P2P 副卡连接"
+            else -> "📡 P2P 副卡直连电脑（不断原网/5G）"
+        }
+
+        if (runtime.broadcasting) {
+            btnOneClick.text = "■ 停止连接"
+            btnOneClick.setBackgroundResource(R.drawable.bg_btn_danger)
+        } else {
+            btnOneClick.text = "⚡ 一键连接电脑"
+            btnOneClick.setBackgroundResource(R.drawable.bg_btn_primary)
+        }
+        tvBeaconLog.text = runtime.beaconLog
+        updateConnectionBadge()
+
+        if (lastObservedP2pState != runtime.p2pConnected || runtime.hotspotOnMainWifi) {
+            lastObservedP2pState = runtime.p2pConnected
+            refreshStatus()
+        }
+    }
+
+    override fun onPairCodeConsumed() {
+        if (etPairCode.text.isNotEmpty()) etPairCode.setText("")
+        if (etPairPort.text.isNotEmpty()) etPairPort.setText("")
+    }
+
+    override fun onAskPcTrust(
+        name: String,
+        detail: String,
+        onAllow: () -> Unit,
+        onCancel: () -> Unit,
+        onBlock: () -> Unit
+    ) {
+        askPc(name, detail, onAllow, onCancel, onBlock)
+    }
+
+    private fun onCompanionButtonClicked() {
+        val bound = CompanionHelper.getBoundCompanion(this)
+        if (bound != null) {
+            AlertDialog.Builder(this)
+                .setTitle("已绑定电脑蓝牙伴侣")
+                .setMessage(
+                    "已绑定设备：${bound.name}\n蓝牙地址：${bound.mac}\n\n" +
+                        "• 系统已授予后台运行与后台网络豁免（无需挂前台常驻通知栏）\n" +
+                        "• 靠近电脑蓝牙范围时可自动唤醒并重连 P2P 副卡"
+                )
+                .setPositiveButton("重新绑定") { _, _ ->
+                    requestBluetoothPermsAndBind()
+                }
+                .setNeutralButton("解除绑定") { _, _ ->
+                    CompanionHelper.unbindAll(this)
+                    refreshCompanionButtons()
+                    refreshStatus()
+                    Toast.makeText(this, "已解除蓝牙伴侣绑定", Toast.LENGTH_SHORT).show()
+                }
+                .setNegativeButton("关闭", null)
+                .show()
+        } else {
+            requestBluetoothPermsAndBind()
+        }
+    }
+
+    private fun requestBluetoothPermsAndBind() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            val perms = mutableListOf<String>()
+            if (checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED) {
+                perms.add(Manifest.permission.BLUETOOTH_CONNECT)
+            }
+            if (checkSelfPermission(Manifest.permission.BLUETOOTH_SCAN) != PackageManager.PERMISSION_GRANTED) {
+                perms.add(Manifest.permission.BLUETOOTH_SCAN)
+            }
+            if (perms.isNotEmpty()) {
+                requestPermissions(perms.toTypedArray(), 9003)
+                return
+            }
+        }
+        startCompanionAssociation()
+    }
+
+    private fun startCompanionAssociation() {
+        Toast.makeText(this, "正在扫描附近的电脑蓝牙，请在系统弹窗中选择你的电脑...", Toast.LENGTH_SHORT).show()
+        CompanionHelper.requestBind(
+            activity = this,
+            onSuccess = { bound ->
+                uiHandler.post {
+                    onCompanionBound(bound)
+                }
+            },
+            onError = { err ->
+                uiHandler.post {
+                    Toast.makeText(this, err, Toast.LENGTH_LONG).show()
+                }
+            }
+        )
+    }
+
+    private fun onCompanionBound(bound: CompanionHelper.BoundCompanion) {
+        refreshCompanionButtons()
+        refreshStatus()
+        Toast.makeText(this, "✅ 已绑定电脑蓝牙伴侣: ${bound.name}", Toast.LENGTH_LONG).show()
+        if (!CompanionHelper.isIgnoringBatteryOptimizations(this)) {
+            CompanionHelper.requestIgnoreBatteryOptimizations(this)
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        if (requestCode == CompanionHelper.REQ_COMPANION_CHOOSE) {
+            val bound = CompanionHelper.handleActivityResult(this, resultCode, data)
+            if (bound != null) {
+                onCompanionBound(bound)
+            }
+            return
+        }
+        super.onActivityResult(requestCode, resultCode, data)
+    }
+
+    private fun refreshCompanionButtons() {
+        val bound = CompanionHelper.getBoundCompanion(this)
+        if (bound != null) {
+            btnCompanionBind.text = "✅ 蓝牙伴侣已绑定: ${bound.name}（防杀后台 / 靠近自动连）"
+            btnCompanionBind.setTextColor(0xFF15803D.toInt())
+        } else {
+            btnCompanionBind.text = "🔗 绑定电脑蓝牙伴侣（防杀后台 / 靠近自动连）"
+            btnCompanionBind.setTextColor(0xFF0E74CC.toInt())
+        }
+
+        if (CompanionHelper.isIgnoringBatteryOptimizations(this)) {
+            btnBatteryOpt.text = "✅ 后台无限制省电豁免已开启（切应用不断连）"
+            btnBatteryOpt.setTextColor(0xFF15803D.toInt())
+        } else {
+            btnBatteryOpt.text = "🔋 开启后台无限制省电豁免（切应用不断连）"
+            btnBatteryOpt.setTextColor(0xFF0F172A.toInt())
+        }
     }
 
     private fun checkAppUpdate(currentVer: String) {
@@ -273,15 +439,6 @@ class MainActivity : Activity() {
         return false
     }
 
-    override fun onDestroy() {
-        pcConfirmDialog?.dismiss()
-        p2pManager?.release()
-        stopBeacon()
-        stopNsdAutoDetect()
-        unregisterWifiCallback()
-        super.onDestroy()
-    }
-
     private fun requestP2pPermsAndConnect() {
         val perms = mutableListOf<String>()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -296,7 +453,7 @@ class MainActivity : Activity() {
             requestPermissions(perms.toTypedArray(), 9002)
             return
         }
-        startP2pConnect()
+        runtime.startP2pConnect()
     }
 
     override fun onRequestPermissionsResult(
@@ -305,54 +462,26 @@ class MainActivity : Activity() {
         grantResults: IntArray
     ) {
         if (requestCode == 9002) {
-            startP2pConnect()
+            runtime.startP2pConnect()
+            return
+        }
+        if (requestCode == 9003) {
+            startCompanionAssociation()
             return
         }
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
     }
 
-    /** 在信标线程调用：已知电脑直接给结论，未知电脑弹框询问。 */
-    private fun decidePc(pcId: String, name: String, ip: String): Trust {
-        val key = TrustStore.pcKey(pcId)
-        if (trust.isBlocked(key, name) || pcId in declinedPcs) return Trust.DENY
-        if (trust.isTrusted(key)) return Trust.ALLOW
-        if (ip == "192.168.137.1" && p2pConnected && trust.hasTrustedP2p(name)) {
-            trust.allow(key, name) // 刚在 P2P 确认框里允许过的同一台电脑，不重复询问
-            return Trust.ALLOW
-        }
-        if (confirmOpen.compareAndSet(false, true)) {
-            uiHandler.post {
-                askPc(name, "地址：$ip",
-                    onAllow = { trust.allow(key, name) },
-                    onCancel = { declinedPcs.add(pcId) },
-                    onBlock = { trust.block(key, name) })
-            }
-        }
-        return Trust.PENDING
-    }
-
-    private fun confirmP2pPeer(name: String, address: String) {
-        val key = TrustStore.p2pKey(address)
-        confirmOpen.set(true)
-        uiHandler.post {
-            askPc(name, "P2P 地址：$address",
-                onAllow = { trust.allow(key, name); p2pManager?.approvePeer(name, address) },
-                onCancel = { p2pManager?.declinePeer(address) },
-                onBlock = { trust.block(key, name); p2pManager?.disconnect() })
-        }
-    }
-
     private fun askPc(name: String, detail: String, onAllow: () -> Unit, onCancel: () -> Unit, onBlock: () -> Unit) {
         pcConfirmDialog?.dismiss()
         if (isFinishing || isDestroyed) {
-            confirmOpen.set(false)
+            onCancel()
             return
         }
-        confirmOpen.set(true)
         pcConfirmDialog = AlertDialog.Builder(this)
             .setTitle("是否允许连接这台电脑？")
             .setMessage(
-                "电脑名称：$name\n$detail\n本机编号：${trust.shortId}（电脑弹窗上应显示相同编号）\n\n" +
+                "电脑名称：$name\n$detail\n本机编号：${runtime.trust.shortId}（电脑弹窗上应显示相同编号）\n\n" +
                     "允许后，这台电脑可以通过 ADB 控制本机。如果不是你自己的电脑，请取消或拉黑。"
             )
             .setPositiveButton("允许连接") { _, _ -> onAllow() }
@@ -361,13 +490,12 @@ class MainActivity : Activity() {
             .setOnCancelListener { onCancel() }
             .create().apply {
                 setCanceledOnTouchOutside(false)
-                setOnDismissListener { if (pcConfirmDialog === this) confirmOpen.set(false) }
                 show()
             }
     }
 
     private fun showTrustList() {
-        val items = trust.list()
+        val items = runtime.trust.list()
         if (items.isEmpty()) {
             Toast.makeText(this, "还没有允许或拉黑过任何电脑", Toast.LENGTH_SHORT).show()
             return
@@ -375,37 +503,29 @@ class MainActivity : Activity() {
         AlertDialog.Builder(this)
             .setTitle("点击可移除，下次会重新询问")
             .setItems(items.map { (name, blocked) -> (if (blocked) "⛔ 已拉黑  " else "✅ 已允许  ") + name }.toTypedArray()) { _, i ->
-                trust.forget(items[i].first)
-                declinedPcs.clear()
+                runtime.trust.forget(items[i].first)
+                runtime.clearDeclined()
                 Toast.makeText(this, "已移除 ${items[i].first}", Toast.LENGTH_SHORT).show()
             }
             .setNegativeButton("关闭", null)
             .show()
     }
 
-    private fun startP2pConnect() {
-        declinedPcs.clear()
-        p2pActive = true
-        btnP2pDirect.text = "■ 取消 P2P 副卡连接"
-        p2pManager?.connect("DIRECT-P2-DirectADB", "DirectADB88")
-        updateConnectionBadge()
-    }
-
     private fun updateConnectionBadge() {
         tvConnBadge.visibility = View.VISIBLE
         when {
-            lanConnected -> {
-                val extra = if (p2pConnected) " · 📡P2P副卡" else if (lanSharing) " · 🌐联网" else " · 📶直连"
+            runtime.lanConnected -> {
+                val extra = if (runtime.p2pConnected) " · 📡P2P副卡" else if (runtime.lanSharing) " · 🌐联网" else " · 📶直连"
                 tvConnBadge.text = "✅ 已连接$extra"
                 tvConnBadge.setTextColor(0xFF15803D.toInt())
                 tvConnBadge.setBackgroundResource(R.drawable.bg_badge_connected)
             }
-            p2pConnected -> {
+            runtime.p2pConnected -> {
                 tvConnBadge.text = "📡 P2P副卡已通 · 等ADB"
                 tvConnBadge.setTextColor(0xFF15803D.toInt())
                 tvConnBadge.setBackgroundResource(R.drawable.bg_badge_connected)
             }
-            broadcasting || p2pActive -> {
+            runtime.broadcasting || runtime.p2pActive -> {
                 tvConnBadge.text = "⏳ 正在连接..."
                 tvConnBadge.setTextColor(0xFFB45309.toInt())
                 tvConnBadge.setBackgroundResource(R.drawable.bg_badge_connecting)
@@ -415,22 +535,6 @@ class MainActivity : Activity() {
                 tvConnBadge.setTextColor(0xFFB91C1C.toInt())
                 tvConnBadge.setBackgroundResource(R.drawable.bg_badge_disconnected)
             }
-        }
-    }
-
-    /**
-     * 连上 Wi-Fi 时自动打开系统「无线调试」（需一次性通过 ADB 授予 WRITE_SECURE_SETTINGS 权限）。
-     */
-    private fun tryAutoEnableWirelessDebugging(): Boolean {
-        return try {
-            Settings.Global.putInt(contentResolver, "adb_wifi_enabled", 1)
-            autoEnableSupported = true
-            true
-        } catch (_: SecurityException) {
-            autoEnableSupported = false
-            false
-        } catch (_: Exception) {
-            false
         }
     }
 
@@ -444,7 +548,7 @@ class MainActivity : Activity() {
             val cb = object : ConnectivityManager.NetworkCallback() {
                 override fun onAvailable(network: Network) {
                     uiHandler.postDelayed({
-                        tryAutoEnableWirelessDebugging()
+                        runtime.tryAutoEnableWirelessDebugging()
                         refreshStatus()
                     }, 800)
                 }
@@ -463,13 +567,6 @@ class MainActivity : Activity() {
         wifiCallback = null
     }
 
-    private fun resolveActivePort(): Int {
-        val manual = etAdbPort.text.toString().trim().toIntOrNull()
-        if (manual != null && manual > 0) return manual
-        if (detectedPort > 0) return detectedPort
-        return 5555
-    }
-
     private fun startNsdAutoDetect() {
         try {
             val mgr = getSystemService(Context.NSD_SERVICE) as? NsdManager ?: return
@@ -486,10 +583,12 @@ class MainActivity : Activity() {
                                 val port = si.port
                                 val myIps = NetworkHelper.getLocalIpv4List().map { it.second }.toSet()
                                 if (port > 0 && hostIp in myIps) {
-                                    detectedPort = port
-                                    detectedSource = "系统无线调试"
+                                    runtime.detectedPort = port
+                                    runtime.detectedSource = "系统无线调试"
                                     uiHandler.post {
-                                        etAdbPort.setText(port.toString())
+                                        if (runtime.manualAdbPort == 0) {
+                                            etAdbPort.setText(port.toString())
+                                        }
                                         refreshStatus()
                                     }
                                 }
@@ -518,61 +617,33 @@ class MainActivity : Activity() {
     }
 
     private fun refreshStatus() {
-        val port = resolveActivePort()
+        val port = runtime.resolveActivePort()
+        val companion = CompanionHelper.getBoundCompanion(this)
+        val batteryExempt = CompanionHelper.isIgnoringBatteryOptimizations(this)
         Thread {
             val ips = NetworkHelper.getLocalIpv4List()
             val open5555 = NetworkHelper.isLocalPortOpen(5555)
             val openActive = if (port == 5555) open5555 else NetworkHelper.isLocalPortOpen(port)
             val ipText = if (ips.isEmpty()) "无活跃网卡" else ips.joinToString("\n") { "  • ${it.first}: ${it.second}" }
             val adbText = when {
-                detectedPort > 0 -> "✅ 已识别 $detectedSource 端口 $detectedPort"
+                runtime.detectedPort > 0 -> "✅ 已识别 ${runtime.detectedSource} 端口 ${runtime.detectedPort}"
                 openActive -> "✅ 本机 adbd 端口 $port 已激活"
                 else -> "⚠️ 本机端口 $port 暂未开放"
             }
-            val autoLine = if (autoEnableSupported) {
+            val autoLine = if (runtime.autoEnableSupported) {
                 "连网自动开无线调试: ✅ 已启用"
             } else {
                 "连网自动开无线调试: 需通过电脑授权一次"
             }
+            val bgLine = buildString {
+                append("后台保活: ")
+                append(if (companion != null) "🔗伴侣(${companion.name})" else "蓝牙伴侣未绑定")
+                append(" · ")
+                append(if (batteryExempt) "🔋省电已豁免" else "省电未豁免")
+            }
             uiHandler.post {
-                tvStatus.text = "$adbText\n$autoLine\n\n本机接口 IP:\n$ipText"
+                tvStatus.text = "$adbText\n$autoLine\n$bgLine\n\n本机接口 IP:\n$ipText"
             }
         }.start()
-    }
-
-    private fun startOneClick() {
-        if (broadcasting) return
-        declinedPcs.clear()
-        beaconSender = BeaconSender(
-            deviceId = trust.deviceId,
-            decide = ::decidePc,
-            adbPortProvider = { resolveActivePort() },
-            pairPortProvider = { etPairPort.text.toString().toIntOrNull() ?: 0 },
-            pairCodeProvider = { etPairCode.text.toString().trim() },
-            onTick = { info ->
-                uiHandler.post { tvBeaconLog.text = info }
-            },
-            onAckState = { state ->
-                lanConnected = state.connected
-                lanSharing = state.sharing
-                uiHandler.post { updateConnectionBadge() }
-            }
-        ).also { it.start() }
-        broadcasting = true
-        btnOneClick.text = "■ 停止连接"
-        btnOneClick.setBackgroundResource(R.drawable.bg_btn_danger)
-        updateConnectionBadge()
-    }
-
-    private fun stopBeacon() {
-        beaconSender?.stop()
-        beaconSender = null
-        broadcasting = false
-        lanConnected = false
-        lanSharing = false
-        btnOneClick.text = "⚡ 一键连接电脑"
-        btnOneClick.setBackgroundResource(R.drawable.bg_btn_primary)
-        tvBeaconLog.text = "已暂停广播"
-        updateConnectionBadge()
     }
 }

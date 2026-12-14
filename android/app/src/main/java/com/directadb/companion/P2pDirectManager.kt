@@ -23,16 +23,18 @@ import java.net.InetAddress
  * 保持主网卡 wlan0 (有网 Wi-Fi) 或 5G 移动数据完全不断网，仅将 192.168.137.0/24 调试流量走副卡。
  */
 class P2pDirectManager(
-    private val context: Context,
+    context: Context,
     private val trust: TrustStore,
-    /** 首次遇到某台电脑时请用户确认；允许后由调用方调用 approvePeer */
-    private val onConfirmPeer: (name: String, address: String) -> Unit,
+    /** 首次遇到某台电脑时请用户确认；返回 false 表示当前无前台界面可弹窗 */
+    private val onConfirmPeer: (name: String, address: String) -> Boolean,
     private val onState: (connected: Boolean, p2pIp: String, statusText: String) -> Unit
 ) {
+    private val appContext: Context = context.applicationContext
     private var manager: WifiP2pManager? = null
     private var channel: WifiP2pManager.Channel? = null
     private var receiver: BroadcastReceiver? = null
     private var registered = false
+    private var wifiLock: android.net.wifi.WifiManager.WifiLock? = null
     private val mainHandler = Handler(Looper.getMainLooper())
     @Volatile
     private var pendingPeerConnect = false
@@ -60,15 +62,16 @@ class P2pDirectManager(
     private var handshakeTimeoutRunnable: Runnable? = null
     private var autoReconnectRunnable: Runnable? = null
     private var discoveryFallbackRunnable: Runnable? = null
+    private var discoveryRescanRunnable: Runnable? = null
 
     private fun getLastGoAddr(): String {
-        return context.getSharedPreferences("direct_adb_prefs", Context.MODE_PRIVATE)
+        return appContext.getSharedPreferences("direct_adb_prefs", Context.MODE_PRIVATE)
             .getString("last_p2p_go_addr", "") ?: ""
     }
 
     private fun saveLastGoAddr(addr: String) {
         if (addr.isBlank()) return
-        context.getSharedPreferences("direct_adb_prefs", Context.MODE_PRIVATE)
+        appContext.getSharedPreferences("direct_adb_prefs", Context.MODE_PRIVATE)
             .edit().putString("last_p2p_go_addr", addr).apply()
     }
 
@@ -77,8 +80,14 @@ class P2pDirectManager(
         handshakeTimeoutRunnable = null
     }
 
+    private fun cancelDiscoveryRescan() {
+        discoveryRescanRunnable?.let { mainHandler.removeCallbacks(it) }
+        discoveryRescanRunnable = null
+    }
+
     private fun cancelPendingTimers() {
         cancelHandshakeTimeout()
+        cancelDiscoveryRescan()
         autoReconnectRunnable?.let { mainHandler.removeCallbacks(it) }
         autoReconnectRunnable = null
         discoveryFallbackRunnable?.let { mainHandler.removeCallbacks(it) }
@@ -88,8 +97,23 @@ class P2pDirectManager(
 
     fun init() {
         if (manager != null) return
-        manager = context.getSystemService(Context.WIFI_P2P_SERVICE) as? WifiP2pManager
-        channel = manager?.initialize(context, Looper.getMainLooper(), null)
+        manager = appContext.getSystemService(Context.WIFI_P2P_SERVICE) as? WifiP2pManager
+        channel = manager?.initialize(appContext, Looper.getMainLooper(), null)
+    }
+
+    /** 启动时同步系统已存在的 P2P 副卡连接状态，确保应用重开或升级后立即接管保活与断线自动重连。 */
+    fun syncExistingConnection(defaultSsid: String = "DIRECT-P2-DirectADB", defaultPass: String = "DirectADB88") {
+        val ip = findP2pIp()
+        if (ip.isEmpty()) return
+        init()
+        if (manager == null || channel == null) return
+        pendingSsid = defaultSsid
+        pendingPass = defaultPass
+        wasConnected = true
+        userDisconnected = false
+        ensureReceiver()
+        startKeepalive(ip)
+        onState(true, ip, "📡 P2P 副卡已直连 ($ip)，主网/5G 不断网")
     }
 
     @SuppressLint("MissingPermission")
@@ -138,11 +162,18 @@ class P2pDirectManager(
                             }
                             if (target != null && pendingPeerConnect) {
                                 pendingPeerConnect = false
+                                cancelDiscoveryRescan()
+                                discoveryFallbackRunnable?.let { mainHandler.removeCallbacks(it) }
+                                discoveryFallbackRunnable = null
                                 currentTargetAddr = target.deviceAddress
                                 if (!trust.isTrusted(TrustStore.p2pKey(target.deviceAddress))) {
                                     awaitingConfirm = true
                                     onState(false, "", "正在等待你确认是否连接 ${target.deviceName} ...")
-                                    onConfirmPeer(target.deviceName, target.deviceAddress)
+                                    val shown = onConfirmPeer(target.deviceName, target.deviceAddress)
+                                    if (!shown) {
+                                        awaitingConfirm = false
+                                        onState(false, "", "发现未授权电脑 ${target.deviceName}，请打开应用确认")
+                                    }
                                     return@requestPeers
                                 }
                                 connectPeer(mgr, ch, target.deviceName, target.deviceAddress)
@@ -185,11 +216,30 @@ class P2pDirectManager(
         }
         receiver = rec
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            context.registerReceiver(rec, filter, Context.RECEIVER_NOT_EXPORTED)
+            appContext.registerReceiver(rec, filter, Context.RECEIVER_NOT_EXPORTED)
         } else {
-            context.registerReceiver(rec, filter)
+            appContext.registerReceiver(rec, filter)
         }
         registered = true
+    }
+
+    /** 清理残留的持久化 P2P 组，防止小米 HyperOS 走 REINVOKE 跳过 PBC 握手导致电脑端拒绝关联。 */
+    private fun clearPersistentGroups(mgr: WifiP2pManager, ch: WifiP2pManager.Channel) {
+        try {
+            val method = WifiP2pManager::class.java.getMethod(
+                "deletePersistentGroup",
+                WifiP2pManager.Channel::class.java,
+                Int::class.javaPrimitiveType,
+                WifiP2pManager.ActionListener::class.java
+            )
+            for (netId in 0..16) {
+                try {
+                    method.invoke(mgr, ch, netId, null)
+                } catch (_: Throwable) {
+                }
+            }
+        } catch (_: Throwable) {
+        }
     }
 
     @SuppressLint("MissingPermission")
@@ -231,7 +281,8 @@ class P2pDirectManager(
         pendingPass = passphrase
         pendingPeerConnect = true
 
-        // 先尝试清理可能残留的旧 P2P 组，再发起 P2P 发现 + 直连
+        // 先清理残留的持久化组与旧 P2P 组，再发起全信道 P2P 发现 + 直连
+        clearPersistentGroups(mgr, ch)
         mgr.removeGroup(ch, object : WifiP2pManager.ActionListener {
             override fun onSuccess() {
                 startDiscoveryOrFallback(mgr, ch, formattedSsid, passphrase)
@@ -267,12 +318,42 @@ class P2pDirectManager(
         passphrase: String
     ) {
         discoveryFallbackRunnable?.let { mainHandler.removeCallbacks(it) }
+        cancelDiscoveryRescan()
         mgr.discoverPeers(ch, object : WifiP2pManager.ActionListener {
             override fun onSuccess() {
                 Log.d("P2pDirect", "discoverPeers started")
                 onState(false, "", "正在搜索电脑（最多 ${DISCOVERY_TIMEOUT_MS / 1000} 秒）...")
+
+                // 当 wlan0 开启但未连路由器时，系统后台扫描可能抢占首轮 5GHz 全信道扫描；每 3.5 秒补扫一次
+                val rescan = object : Runnable {
+                    override fun run() {
+                        if (!pendingPeerConnect || userDisconnected) return
+                        try {
+                            mgr.stopPeerDiscovery(ch, object : WifiP2pManager.ActionListener {
+                                override fun onSuccess() {
+                                    if (pendingPeerConnect && !userDisconnected) {
+                                        mgr.discoverPeers(ch, null)
+                                    }
+                                }
+                                override fun onFailure(reason: Int) {
+                                    if (pendingPeerConnect && !userDisconnected) {
+                                        mgr.discoverPeers(ch, null)
+                                    }
+                                }
+                            })
+                        } catch (_: Exception) {
+                        }
+                        if (pendingPeerConnect && !userDisconnected) {
+                            mainHandler.postDelayed(this, DISCOVERY_RESCAN_MS)
+                        }
+                    }
+                }
+                discoveryRescanRunnable = rescan
+                mainHandler.postDelayed(rescan, DISCOVERY_RESCAN_MS)
+
                 val fallback = Runnable {
                     discoveryFallbackRunnable = null
+                    cancelDiscoveryRescan()
                     if (pendingPeerConnect && !userDisconnected) {
                         pendingPeerConnect = false
                         if (blockedPeerSeen) {
@@ -313,6 +394,13 @@ class P2pDirectManager(
         val cfg = WifiP2pConfig().apply {
             deviceAddress = address
             wps.setup = WpsInfo.PBC
+            groupOwnerIntent = 0
+        }
+        try {
+            val netIdField = WifiP2pConfig::class.java.getDeclaredField("netId")
+            netIdField.isAccessible = true
+            netIdField.setInt(cfg, -1) // NETWORK_ID_TEMPORARY: 强制全新 PBC 协商，避免复用失效持久化组
+        } catch (_: Throwable) {
         }
         Log.d("P2pDirect", "Connecting via peer discovery to $name ($address)")
         doConnect(mgr, ch, cfg, name, onFail)
@@ -415,7 +503,37 @@ class P2pDirectManager(
         }.start()
     }
 
+    private fun acquireLowLatencyWifiLock() {
+        try {
+            if (wifiLock?.isHeld == true) return
+            val wm = appContext.getSystemService(Context.WIFI_SERVICE) as? android.net.wifi.WifiManager ?: return
+            val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                android.net.wifi.WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+            } else {
+                @Suppress("DEPRECATION")
+                android.net.wifi.WifiManager.WIFI_MODE_FULL_HIGH_PERF
+            }
+            val lock = wm.createWifiLock(mode, "DirectADB:P2pLowLatency").apply {
+                setReferenceCounted(false)
+                acquire()
+            }
+            wifiLock = lock
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun releaseWifiLock() {
+        try {
+            if (wifiLock?.isHeld == true) {
+                wifiLock?.release()
+            }
+        } catch (_: Throwable) {
+        }
+        wifiLock = null
+    }
+
     private fun startKeepalive(localP2pIp: String) {
+        acquireLowLatencyWifiLock()
         if (keepaliveRunning) return
         keepaliveRunning = true
         val t = Thread {
@@ -451,7 +569,10 @@ class P2pDirectManager(
         keepaliveRunning = false
         keepaliveThread?.interrupt()
         keepaliveThread = null
+        releaseWifiLock()
     }
+
+    fun hasActiveP2pIp(): Boolean = findP2pIp().isNotEmpty()
 
     private fun findP2pIp(): String {
         val list = NetworkHelper.getLocalIpv4List()
@@ -494,7 +615,7 @@ class P2pDirectManager(
         stopKeepalive()
         if (registered) {
             try {
-                context.unregisterReceiver(receiver)
+                appContext.unregisterReceiver(receiver)
             } catch (_: Exception) {
             }
             registered = false
@@ -502,7 +623,8 @@ class P2pDirectManager(
     }
 
     companion object {
-        /** 搜索电脑的最长等待时间；搜到会立即连接。部分机型搜索较慢，不能设得太短。 */
-        private const val DISCOVERY_TIMEOUT_MS = 30_000L
+        /** 搜索电脑的超时窗口（12 秒内每 3.5 秒全信道补扫一次，搜到立即连接）。 */
+        private const val DISCOVERY_TIMEOUT_MS = 12_000L
+        private const val DISCOVERY_RESCAN_MS = 3_500L
     }
 }

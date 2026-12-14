@@ -16,6 +16,30 @@ PC_ROOT = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent.parent))
 EXE_ROOT = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parent.parent
 
 
+def _ensure_ascii_adb(adb_file: Path) -> str:
+    """Windows 下 adb.exe 位于中文路径时可能无法枚举 USB WinUSB 设备，自动同步至纯英文公共目录。"""
+    raw = str(adb_file)
+    if os.name != "nt" or raw.isascii():
+        return raw
+    try:
+        stage_dir = Path(os.environ.get("PUBLIC", r"C:\Users\Public")) / "DirectADB" / "platform-tools"
+        stage_dir.mkdir(parents=True, exist_ok=True)
+        src_dir = adb_file.parent
+        for name in ("adb.exe", "AdbWinApi.dll", "AdbWinUsbApi.dll"):
+            src = src_dir / name
+            if not src.is_file():
+                continue
+            dst = stage_dir / name
+            if not dst.is_file() or dst.stat().st_size != src.stat().st_size:
+                shutil.copy2(src, dst)
+        staged = stage_dir / "adb.exe"
+        if staged.is_file():
+            return str(staged)
+    except OSError:
+        pass
+    return raw
+
+
 @dataclass
 class AdbDevice:
     serial: str
@@ -102,7 +126,7 @@ class AdbClient:
         ]
         for path in candidates:
             if path and Path(path).is_file():
-                return path
+                return _ensure_ascii_adb(Path(path).resolve())
         return None
 
     def run(self, args: List[str], timeout: float = 10.0) -> Tuple[int, str, str]:
