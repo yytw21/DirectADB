@@ -77,12 +77,18 @@ class BeaconSender(
 ) {
     private val running = AtomicBoolean(false)
     private var worker: Thread? = null
+    private var ackListenerThread: Thread? = null
+    private var ackListenerSocket: DatagramSocket? = null
+    @Volatile
     private var lastConnectedAt: Long = 0L
+    @Volatile
     private var lastPcName: String = ""
+    @Volatile
     private var lastSharing: Boolean = false
 
     fun start() {
         if (!running.compareAndSet(false, true)) return
+        startDirectAckListener()
         worker = Thread {
             DatagramSocket().use { socket ->
                 socket.broadcast = true
@@ -166,8 +172,64 @@ class BeaconSender(
         }
     }
 
+    /**
+     * 监听电脑端经 p2p0 主动推送到 37556 端口的已连接 ACK：
+     * 手机使用 5G 流量 + P2P 副卡时，Android fwmark 会把本机发往 192.168.137.1 的 UDP 误路由至 5G 网卡，
+     * 由电脑端直接向 192.168.137.x:37556 回推 ACK 可 100% 绕过该路由限制，消除「副卡已通·等ADB」卡住。
+     */
+    private fun startDirectAckListener() {
+        val t = Thread {
+            var sock: DatagramSocket? = null
+            try {
+                sock = DatagramSocket(null).apply {
+                    reuseAddress = true
+                    bind(InetSocketAddress(37556))
+                    soTimeout = 1000
+                }
+                ackListenerSocket = sock
+                val buf = ByteArray(1024)
+                while (running.get()) {
+                    try {
+                        val pkt = DatagramPacket(buf, buf.size)
+                        sock.receive(pkt)
+                        if (pkt.length < 2) continue
+                        val text = String(pkt.data, 0, pkt.length, Charsets.UTF_8)
+                        val json = JSONObject(text)
+                        if (json.optString("app") == "DirectADB" && json.optString("ack") == "connected") {
+                            lastConnectedAt = System.currentTimeMillis()
+                            lastPcName = json.optString("pc_name", "电脑")
+                            lastSharing = json.optBoolean("sharing", false)
+                            onAckState(PcAckState(true, lastPcName, lastSharing))
+                            onTick("已连接至 $lastPcName (端口 ${adbPortProvider()})")
+                        }
+                    } catch (_: SocketTimeoutException) {
+                    } catch (_: Exception) {
+                        if (!running.get()) break
+                    }
+                }
+            } catch (_: Exception) {
+            } finally {
+                try {
+                    sock?.close()
+                } catch (_: Exception) {
+                }
+                ackListenerSocket = null
+            }
+        }
+        t.isDaemon = true
+        ackListenerThread = t
+        t.start()
+    }
+
     fun stop() {
         running.set(false)
+        try {
+            ackListenerSocket?.close()
+        } catch (_: Exception) {
+        }
+        ackListenerSocket = null
+        ackListenerThread?.interrupt()
+        ackListenerThread = null
         worker?.interrupt()
         worker = null
     }

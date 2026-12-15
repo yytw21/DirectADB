@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import json
+import platform
 import socket
 import sys
 import threading
@@ -669,6 +670,8 @@ class DirectAdbApp(tk.Tk):
                 self._save_history(phone.ip, phone.adb_port)
                 if self.var_auto_net_share.get():
                     self.net_sharer.enable_for_device(self.adb, target)
+                if phone.ip.startswith("192.168.137."):
+                    self._push_direct_ack(phone.ip, target in self.net_sharer.shared_serials)
                 self._set_hint(f"✅ 已连接 {phone.model or target}")
                 self.refresh_devices()
 
@@ -811,24 +814,68 @@ class DirectAdbApp(tk.Tk):
                             continue
                         if probe_tcp_port(ip, port, timeout=0.35):
                             self._handle_discovered_phone(DiscoveredPhone(ip=ip, adb_port=port, source="wifidirect-arp"))
-                if now - last_keepalive >= 25.0:
+                if now - last_keepalive >= 3.0:
                     last_keepalive = now
                     for d in list(self._devices_cache):
                         if d.is_tcp and d.state == "device" and d.serial.startswith("192.168.137."):
                             ip, _, _ = d.serial.partition(":")
-                            self._send_udp_keepalive(ip)
+                            self._push_direct_ack(ip, d.serial in self.net_sharer.shared_serials)
                 self._worker_stop.wait(2.5)
 
         self.after(0, self._reset_buttons)
 
-    @staticmethod
-    def _send_udp_keepalive(ip: str) -> None:
-        """发送无害 1 字节 UDP 包唤醒 5GHz Wi-Fi Direct 射频，不触碰手机 adbd:5555 TCP 套接字。"""
+    def _push_direct_ack(self, ip: str, sharing: bool = False) -> None:
+        """经 p2p0 主动向手机 37556 端口推送已连接 ACK（兼作 5GHz 射频保活）。
+        绕过 Android 5G 流量模式下默认 fwmark 将手机主动发出的 UDP 信标误路由到蜂窝网卡的问题。
+        """
+        payload = json.dumps(
+            {
+                "app": "DirectADB",
+                "ack": "connected",
+                "pc_name": platform.node() or "Windows PC",
+                "pc_id": self.trust.pc_id,
+                "sharing": sharing,
+            }
+        ).encode("utf-8")
         try:
             with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
-                s.sendto(b"K", (ip, 37556))
+                s.sendto(payload, (ip, 37556))
         except OSError:
             pass
+
+    def _probe_wfd_peers_soon(self) -> None:
+        """收到 PEER_CONNECTED 后快速扫描副卡 ARP 与历史 192.168.137.x 地址，秒连 ADB。"""
+        if not self.adb or self._worker_stop.is_set():
+            return
+
+        def _task() -> None:
+            port = self._get_port()
+            for delay in (0.6, 1.5, 2.5):
+                if self._worker_stop.wait(delay):
+                    return
+                cur = get_network_snapshot()
+                wfd = cur.active_wifidirect
+                candidates: list[str] = []
+                if wfd and wfd.if_index:
+                    for ip in get_arp_neighbors(wfd.if_index):
+                        if ip != wfd.ipv4 and ip not in candidates:
+                            candidates.append(ip)
+                for hip in list(self._history.keys()):
+                    if hip.startswith("192.168.137.") and hip not in candidates:
+                        candidates.append(hip)
+                for ip in candidates:
+                    if self._worker_stop.is_set():
+                        return
+                    if self._check_ip_connected(ip)[0]:
+                        self._push_direct_ack(ip, False)
+                        continue
+                    self._last_ip_attempt.pop(ip, None)
+                    hp = self._history.get(ip, port)
+                    probe_port = hp if hp > 0 else port
+                    if probe_tcp_port(ip, probe_port, timeout=0.35):
+                        self._handle_discovered_phone(DiscoveredPhone(ip=ip, adb_port=probe_port, source="wifidirect-arp"))
+
+        threading.Thread(target=_task, daemon=True).start()
 
     def _reset_buttons(self) -> None:
         self._running = False
@@ -852,7 +899,8 @@ class DirectAdbApp(tk.Tk):
             ok = evt.get("status") in ("Paired", "AlreadyPaired")
             self._set_hint(f"✅ {name} 副卡配对成功" if ok else f"⚠️ {name} 副卡配对未成功: {evt.get('status')}")
         elif etype == "PEER_CONNECTED":
-            self._set_hint(f"✅ {name} 副卡已接入，正在等待 ADB")
+            self._set_hint(f"✅ {name} 副卡已接入，正在连接 ADB...")
+            self._probe_wfd_peers_soon()
         elif etype == "PEER_FAILED":
             self._set_hint(f"⚠️ 副卡连接失败（{evt.get('step')}）: {evt.get('message')}")
 
