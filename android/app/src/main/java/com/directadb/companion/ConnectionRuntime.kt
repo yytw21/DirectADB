@@ -139,7 +139,12 @@ class ConnectionRuntime private constructor(context: Context) {
             rawText
         }
         p2pConnected = connected && !hotspotOnMainWifi
+        val prevIp = p2pIp
         p2pIp = if (p2pConnected) ip else ""
+        if (p2pIp.isNotEmpty() && p2pIp != prevIp) {
+            // 副卡刚拿到新地址：立刻经 p2p0 发信标，让电脑马上知道本机新 IP 和 ADB 端口
+            if (!broadcasting) mainHandler.post { startBeacon() } else beaconSender?.kick()
+        }
         if (hotspotOnMainWifi) p2pActive = false
         if (!connected && !statusText.startsWith("正在") && !statusText.contains("握手成功") && !statusText.contains("自动重连")) {
             p2pActive = false
@@ -177,7 +182,6 @@ class ConnectionRuntime private constructor(context: Context) {
                 notifyUi()
             },
             onAckState = { state ->
-                val newlyConnected = state.connected && !lanConnected
                 lanConnected = state.connected
                 lanSharing = state.sharing
                 if (state.connected && pairCode.isNotEmpty()) {
@@ -186,12 +190,9 @@ class ConnectionRuntime private constructor(context: Context) {
                     pairPort = 0
                     mainHandler.post { uiBridge?.onPairCodeConsumed() }
                 }
-                if (newlyConnected || !state.connected) {
-                    notifyUi()
-                } else {
-                    notifyUi()
-                }
-            }
+                notifyUi()
+            },
+            p2pIpProvider = { p2pIp }
         ).also { it.start() }
         broadcasting = true
         notifyUi()

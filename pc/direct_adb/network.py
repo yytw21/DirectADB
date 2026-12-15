@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import ipaddress
 import json
+import re
 import socket
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
-from typing import List, Optional
+from typing import Iterable, List, Optional, Tuple
 
 VPN_KEYWORDS = (
     "vpn",
@@ -182,8 +184,50 @@ $adapters = Get-NetAdapter | ForEach-Object {
     return NetworkSnapshot(adapters=adapters, wlan_ssid=get_current_wlan_ssid())
 
 
+_ARP_SKIP_MACS = {"ff-ff-ff-ff-ff-ff", "00-00-00-00-00-00"}
+
+
+def parse_arp_output(text: str, if_index: int) -> Optional[List[str]]:
+    """解析 `arp -a` 输出中指定网卡（--- 0x<ifIndex>）下的邻居 IP；找不到该网卡段时返回 None。"""
+    found = False
+    in_section = False
+    result: List[str] = []
+    for line in text.splitlines():
+        head = re.search(r"---\s*0x([0-9a-fA-F]+)", line)
+        if head:
+            in_section = int(head.group(1), 16) == if_index
+            found = found or in_section
+            continue
+        if not in_section:
+            continue
+        m = re.match(r"\s*(\d+\.\d+\.\d+\.\d+)\s+([0-9a-fA-F-]{17})", line)
+        if not m:
+            continue
+        ip, mac = m.group(1), m.group(2).lower()
+        first = int(ip.split(".", 1)[0])
+        if mac in _ARP_SKIP_MACS or 224 <= first <= 239 or ip.endswith(".255"):
+            continue
+        result.append(ip)
+    return result if found else None
+
+
 def get_arp_neighbors(if_index: int) -> List[str]:
-    """获取指定网卡上的活跃 IPv4 邻居地址（含 Wi-Fi Direct DHCP 常见的 Permanent 状态）。"""
+    """获取指定网卡上的 IPv4 邻居地址。
+
+    优先用 `arp -a`（约 30ms），比每轮启动 PowerShell（1~2 秒）快得多；解析失败再回退。
+    """
+    try:
+        proc = subprocess.run(
+            ["arp", "-a"],
+            capture_output=True,
+            timeout=4.0,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        parsed = parse_arp_output(proc.stdout.decode("mbcs", errors="replace"), if_index)
+        if parsed is not None:
+            return parsed
+    except Exception:
+        pass
     ps = (
         f"Get-NetNeighbor -AddressFamily IPv4 -InterfaceIndex {if_index} -ErrorAction SilentlyContinue | "
         "Where-Object { $_.State -in @('Reachable','Stale','Delay','Probe','Permanent') -and "
@@ -197,6 +241,35 @@ def get_arp_neighbors(if_index: int) -> List[str]:
     if isinstance(raw, list):
         return [str(x) for x in raw if x]
     return []
+
+
+def sweep_subnet(
+    local_ip: str,
+    ports: Iterable[int],
+    skip: Iterable[str] = (),
+    timeout: float = 0.3,
+    workers: int = 96,
+) -> List[Tuple[str, int]]:
+    """并发探测 local_ip 所在 /24 网段内开放了 ADB 端口的地址。
+
+    Wi-Fi Direct 每次重连都会给手机分配新的随机地址，而 Windows 邻居表是被动的——
+    手机没往电脑发过包，邻居表里就没有它。主动扫一遍整个 /24（约 1 秒）可以不依赖邻居表。
+    """
+    parts = local_ip.split(".")
+    if len(parts) != 4:
+        return []
+    prefix = ".".join(parts[:3])
+    skip_set = set(skip) | {local_ip}
+    port_list = [p for p in dict.fromkeys(ports) if p and p > 0]
+    jobs = [(f"{prefix}.{i}", port) for i in range(2, 255) for port in port_list if f"{prefix}.{i}" not in skip_set]
+    if not jobs:
+        return []
+    found: List[Tuple[str, int]] = []
+    with ThreadPoolExecutor(max_workers=min(workers, len(jobs))) as pool:
+        for (ip, port), ok in zip(jobs, pool.map(lambda j: probe_tcp_port(j[0], j[1], timeout), jobs)):
+            if ok:
+                found.append((ip, port))
+    return found
 
 
 def probe_tcp_port(ip: str, port: int, timeout: float = 0.45) -> bool:

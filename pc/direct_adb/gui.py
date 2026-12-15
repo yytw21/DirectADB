@@ -25,6 +25,7 @@ from .network import (
     get_arp_neighbors,
     get_network_snapshot,
     probe_tcp_port,
+    sweep_subnet,
 )
 from .qr_dialog import WifiQrDialog
 from .scrcpy import find_scrcpy, launch_scrcpy
@@ -36,6 +37,11 @@ from .vpn_route import VpnRouteManager, is_admin
 from .wifidirect import WiFiDirectHost, find_wfd_host_exe
 
 HISTORY_FILE = Path.home() / ".direct_adb_history.json"
+HISTORY_MAX = 12  # Wi-Fi Direct 每次分配随机地址，历史只留最近几条，否则逐个探测会越来越慢
+OFFLINE_GRACE_SEC = 15.0  # 设备掉成 offline 后先留给 adb 自带的重连，超时再断开
+HEALTH_INTERVAL_SEC = 5.0
+HEALTH_MAX_FAILS = 2
+WFD_PROBE_WINDOW_SEC = 25.0
 
 BG_CANVAS = "#F1F5F9"
 BG_CARD = "#FFFFFF"
@@ -90,6 +96,11 @@ class DirectAdbApp(tk.Tk):
         self._device_ips = DeviceIpIndex()
         self._refresh_in_progress = False
         self._history: Dict[str, int] = self._load_history()
+        self._offline_since: Dict[str, float] = {}
+        self._health_fails: Dict[str, int] = {}
+        self._wfd_probe_until = 0.0
+        self._wfd_probe_lock = threading.Lock()
+        self._health_thread: Optional[threading.Thread] = None
 
         self.var_mode_status = tk.StringVar(value="待机中 · 点击左侧按钮一键连接手机")
         self.var_net_status = tk.StringVar(value="正在检测网卡...")
@@ -127,13 +138,17 @@ class DirectAdbApp(tk.Tk):
             try:
                 data = json.loads(HISTORY_FILE.read_text(encoding="utf-8"))
                 if isinstance(data, dict):
-                    return {str(k): int(v) for k, v in data.items()}
+                    items = [(str(k), int(v)) for k, v in data.items()]
+                    return dict(items[-HISTORY_MAX:])
             except Exception:
                 pass
         return {}
 
     def _save_history(self, ip: str, port: int) -> None:
+        self._history.pop(ip, None)
         self._history[ip] = port
+        while len(self._history) > HISTORY_MAX:
+            self._history.pop(next(iter(self._history)))
         try:
             HISTORY_FILE.write_text(json.dumps(self._history, indent=2), encoding="utf-8")
         except Exception:
@@ -433,11 +448,23 @@ class DirectAdbApp(tk.Tk):
         def _tid(d: AdbDevice) -> int:
             return int(d.transport_id) if d.transport_id.isdigit() else 0
 
+        now = time.monotonic()
+        live = {d.serial for d in devs}
+        for gone in [s for s in self._offline_since if s not in live]:
+            self._offline_since.pop(gone, None)
         for d in sorted(devs, key=_tid, reverse=True):
             if d.is_tcp and d.state == "offline":
+                # 先给 adb 自带的掉线重连一点时间；信号抖一下就 disconnect 反而会把它彻底断掉
+                first = self._offline_since.setdefault(d.serial, now)
+                if now - first < OFFLINE_GRACE_SEC:
+                    cleaned.append(d)
+                    continue
+                self._offline_since.pop(d.serial, None)
                 self.adb.disconnect(d.serial)
                 self._connected_targets.discard(d.serial)
+                self._forget_attempt(d.serial)
                 continue
+            self._offline_since.pop(d.serial, None)
             if d.is_tcp and d.state == "device":
                 # 按硬件序列号去重：同一台手机的重复通道才断开，两台同型号手机可以并存
                 hw_id = self._get_hardware_id(d)
@@ -462,6 +489,12 @@ class DirectAdbApp(tk.Tk):
                         self.net_sharer.ensure_tunnel_alive(self.adb, d.serial)
 
         return cleaned
+
+    def _forget_attempt(self, serial: str) -> None:
+        """断开后清掉该地址的 15 秒重试节流，让信标/扫描能立刻重新连。"""
+        host = serial.rpartition(":")[0]
+        if host:
+            self._last_ip_attempt.pop(host, None)
 
     def refresh_devices(self) -> None:
         if not self.adb or self._refresh_in_progress:
@@ -707,6 +740,9 @@ class DirectAdbApp(tk.Tk):
 
         self._worker_thread = threading.Thread(target=self._run_worker, args=(mode,), daemon=True)
         self._worker_thread.start()
+        if not (self._health_thread and self._health_thread.is_alive()):
+            self._health_thread = threading.Thread(target=self._health_loop, name="adb-health", daemon=True)
+            self._health_thread.start()
 
     def _run_worker(self, mode: str) -> None:
         assert self.adb is not None
@@ -816,13 +852,52 @@ class DirectAdbApp(tk.Tk):
                             self._handle_discovered_phone(DiscoveredPhone(ip=ip, adb_port=port, source="wifidirect-arp"))
                 if now - last_keepalive >= 3.0:
                     last_keepalive = now
-                    for d in list(self._devices_cache):
-                        if d.is_tcp and d.state == "device" and d.serial.startswith("192.168.137."):
-                            ip, _, _ = d.serial.partition(":")
-                            self._push_direct_ack(ip, d.serial in self.net_sharer.shared_serials)
+                    self._push_acks_to_connected()
                 self._worker_stop.wait(2.5)
 
         self.after(0, self._reset_buttons)
+
+    def _push_acks_to_connected(self) -> None:
+        """按 IP 给所有已连上的副卡手机推「已连接」：mDNS 自动连上的设备序列号不含 IP，也要推到。"""
+        for d in list(self._devices_cache):
+            if not (d.is_tcp and d.state == "device"):
+                continue
+            for ip in self._device_ips.ips_of(d):
+                if ip.startswith("192.168.137."):
+                    self._push_direct_ack(ip, d.serial in self.net_sharer.shared_serials)
+
+    def _health_loop(self) -> None:
+        """应用层保活：定期对每台无线设备做一次真实的 adb 往返，连续失败就断开重连。"""
+        while self._running and not self._worker_stop.wait(HEALTH_INTERVAL_SEC):
+            if not self.adb:
+                continue
+            devs = [d for d in list(self._devices_cache) if d.is_tcp and d.state == "device"]
+            for gone in [s for s in self._health_fails if s not in {d.serial for d in devs}]:
+                self._health_fails.pop(gone, None)
+            for d in devs:
+                if self._worker_stop.is_set():
+                    return
+                if self.adb.ping(d.serial):
+                    self._health_fails.pop(d.serial, None)
+                    continue
+                fails = self._health_fails.get(d.serial, 0) + 1
+                self._health_fails[d.serial] = fails
+                if fails < HEALTH_MAX_FAILS:
+                    continue
+                self._health_fails.pop(d.serial, None)
+                ips = self._device_ips.ips_of(d)
+                self.adb.disconnect(d.serial)
+                self._connected_targets.discard(d.serial)
+                self._set_hint(f"🔄 {d.model or d.serial} 无响应，正在重新连接...")
+                host, _, port_s = d.serial.rpartition(":")
+                if host and port_s.isdigit():
+                    self._last_ip_attempt.pop(host, None)
+                    ok, _ = self.adb.connect(host, int(port_s))
+                    if ok:
+                        self._set_hint(f"✅ 已重新连接 {d.model or d.serial}")
+                if any(ip.startswith("192.168.137.") for ip in ips):
+                    self._probe_wfd_peers_soon()
+                self.refresh_devices()
 
     def _push_direct_ack(self, ip: str, sharing: bool = False) -> None:
         """经 p2p0 主动向手机 37556 端口推送已连接 ACK（兼作 5GHz 射频保活）。
@@ -844,38 +919,66 @@ class DirectAdbApp(tk.Tk):
             pass
 
     def _probe_wfd_peers_soon(self) -> None:
-        """收到 PEER_CONNECTED 后快速扫描副卡 ARP 与历史 192.168.137.x 地址，秒连 ADB。"""
+        """副卡接入后持续约 25 秒主动找手机：先查邻居表和历史，再并发扫描整个 192.168.137.0/24。
+
+        手机每次重连都会拿到新的随机地址，DHCP 有时要 5~10 秒；只扫 2.5 秒会扑空，
+        之后又只能靠被动的邻居表，导致手机一直停在「副卡已通 · 等ADB」。
+        """
         if not self.adb or self._worker_stop.is_set():
             return
+        with self._wfd_probe_lock:
+            already = time.monotonic() < self._wfd_probe_until
+            self._wfd_probe_until = time.monotonic() + WFD_PROBE_WINDOW_SEC
+            if already:
+                return  # 已有扫描线程在跑，只延长窗口
+
+        def _connected_ips() -> set[str]:
+            ips: set[str] = set()
+            for d in list(self._devices_cache):
+                if d.is_tcp and d.state == "device":
+                    ips |= self._device_ips.ips_of(d)
+            return ips
 
         def _task() -> None:
             port = self._get_port()
-            for delay in (0.6, 1.5, 2.5):
-                if self._worker_stop.wait(delay):
+            first = True
+            while not self._worker_stop.is_set() and time.monotonic() < self._wfd_probe_until:
+                if self._worker_stop.wait(0.6 if first else 2.0):
                     return
+                first = False
                 cur = get_network_snapshot()
                 wfd = cur.active_wifidirect
-                candidates: list[str] = []
-                if wfd and wfd.if_index:
-                    for ip in get_arp_neighbors(wfd.if_index):
-                        if ip != wfd.ipv4 and ip not in candidates:
-                            candidates.append(ip)
-                for hip in list(self._history.keys()):
-                    if hip.startswith("192.168.137.") and hip not in candidates:
-                        candidates.append(hip)
-                for ip in candidates:
+                if not (wfd and wfd.ipv4):
+                    continue
+                connected = _connected_ips()
+                if connected:
+                    self._push_acks_to_connected()
+                ports = [port] + [p for ip, p in self._history.items() if ip.startswith("192.168.137.")]
+                quick: list[str] = []
+                for ip in get_arp_neighbors(wfd.if_index) + list(self._history.keys()):
+                    if ip.startswith("192.168.137.") and ip != wfd.ipv4 and ip not in quick and ip not in connected:
+                        quick.append(ip)
+                hits: list[tuple[str, int]] = []
+                for ip in quick:
+                    hp = self._history.get(ip, port)
+                    if probe_tcp_port(ip, hp, timeout=0.3):
+                        hits.append((ip, hp))
+                    elif hp != port and probe_tcp_port(ip, port, timeout=0.3):
+                        hits.append((ip, port))
+                if not hits:
+                    hits = sweep_subnet(wfd.ipv4, ports, skip=connected | {wfd.ipv4}, timeout=0.3)
+                for ip, hp in hits:
                     if self._worker_stop.is_set():
                         return
-                    if self._check_ip_connected(ip)[0]:
-                        self._push_direct_ack(ip, False)
-                        continue
                     self._last_ip_attempt.pop(ip, None)
-                    hp = self._history.get(ip, port)
-                    probe_port = hp if hp > 0 else port
-                    if probe_tcp_port(ip, probe_port, timeout=0.35):
-                        self._handle_discovered_phone(DiscoveredPhone(ip=ip, adb_port=probe_port, source="wifidirect-arp"))
+                    self._handle_discovered_phone(DiscoveredPhone(ip=ip, adb_port=hp, source="wifidirect-arp"))
+                if hits and _connected_ips() - connected:
+                    with self._wfd_probe_lock:
+                        self._wfd_probe_until = 0.0  # 新手机已连上，结束本轮
+            with self._wfd_probe_lock:
+                self._wfd_probe_until = 0.0
 
-        threading.Thread(target=_task, daemon=True).start()
+        threading.Thread(target=_task, name="wfd-probe", daemon=True).start()
 
     def _reset_buttons(self) -> None:
         self._running = False

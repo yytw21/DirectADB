@@ -73,7 +73,9 @@ class BeaconSender(
     private val pairPortProvider: () -> Int,
     private val pairCodeProvider: () -> String,
     private val onTick: (String) -> Unit,
-    private val onAckState: (PcAckState) -> Unit
+    private val onAckState: (PcAckState) -> Unit,
+    /** 当前 P2P 副卡 IP（未连接时为空）。发往电脑的信标会绑定这个源地址，强制走 p2p0。 */
+    private val p2pIpProvider: () -> String = { "" }
 ) {
     private val running = AtomicBoolean(false)
     private var worker: Thread? = null
@@ -85,6 +87,41 @@ class BeaconSender(
     private var lastPcName: String = ""
     @Volatile
     private var lastSharing: Boolean = false
+    private var p2pSocket: DatagramSocket? = null
+    private var p2pSocketIp: String = ""
+    private val wakeLock = Object()
+    @Volatile
+    private var wakeRequested = false
+
+    /** 副卡刚拿到 IP 时调用：立即发一轮信标，不再等下一个周期。 */
+    fun kick() {
+        synchronized(wakeLock) {
+            wakeRequested = true
+            wakeLock.notifyAll()
+        }
+    }
+
+    /** 绑定到副卡 IP 的套接字：手机开 5G 时，未绑定的 UDP 可能被系统路由到蜂窝网卡，电脑收不到。 */
+    private fun ensureP2pSocket(): DatagramSocket? {
+        val ip = p2pIpProvider()
+        if (ip == p2pSocketIp && p2pSocket?.isClosed == false) return p2pSocket
+        try {
+            p2pSocket?.close()
+        } catch (_: Exception) {
+        }
+        p2pSocket = null
+        p2pSocketIp = ip
+        if (ip.isEmpty()) return null
+        return try {
+            DatagramSocket(InetSocketAddress(InetAddress.getByName(ip), 0)).apply {
+                broadcast = true
+                soTimeout = 120
+            }.also { p2pSocket = it }
+        } catch (_: Exception) {
+            p2pSocketIp = ""
+            null
+        }
+    }
 
     fun start() {
         if (!running.compareAndSet(false, true)) return
@@ -92,7 +129,7 @@ class BeaconSender(
         worker = Thread {
             DatagramSocket().use { socket ->
                 socket.broadcast = true
-                socket.soTimeout = 450
+                socket.soTimeout = 150
                 val recvBuf = ByteArray(1024)
 
                 while (running.get()) {
@@ -102,6 +139,14 @@ class BeaconSender(
                         val replied = HashSet<String>()
                         var waitingConfirm = false
 
+                        val p2pSock = ensureP2pSocket()
+                        val pcGateway = InetAddress.getByName(P2P_GATEWAY)
+                        if (p2pSock != null) {
+                            try {
+                                p2pSock.send(DatagramPacket(payload, payload.size, pcGateway, NetworkHelper.BEACON_PORT))
+                            } catch (_: Exception) {
+                            }
+                        }
                         val targets = collectBroadcastTargets()
                         for (target in targets) {
                             try {
@@ -116,21 +161,23 @@ class BeaconSender(
                             }
                         }
 
-                        // 短暂等待电脑端回发的 ACK 连接确认包
+                        // 短暂等待电脑端回发的 ACK 连接确认包（普通套接字与副卡套接字都要收）
                         val waitEnd = System.currentTimeMillis() + 450
+                        val sockets = listOfNotNull(socket, p2pSock)
                         while (System.currentTimeMillis() < waitEnd && running.get()) {
-                            try {
-                                val resp = DatagramPacket(recvBuf, recvBuf.size)
-                                socket.receive(resp)
-                                val text = String(resp.data, 0, resp.length, Charsets.UTF_8)
-                                val json = JSONObject(text)
-                                if (json.optString("app") == "DirectADB") {
+                            for (s in sockets) {
+                                try {
+                                    val resp = DatagramPacket(recvBuf, recvBuf.size)
+                                    s.receive(resp)
+                                    val text = String(resp.data, 0, resp.length, Charsets.UTF_8)
+                                    val json = JSONObject(text)
+                                    if (json.optString("app") != "DirectADB") continue
                                     val ack = json.optString("ack")
                                     val pcId = json.optString("pc_id")
                                     if (pcId.isNotEmpty()) {
                                         val verdict = decide(pcId, json.optString("pc_name", "电脑"), resp.address.hostAddress ?: "")
                                         if (verdict == Trust.PENDING) waitingConfirm = true
-                                        else if (replied.add(pcId)) sendVerdict(socket, resp.address, pcId, verdict == Trust.ALLOW)
+                                        else if (replied.add(pcId)) sendVerdict(s, resp.address, pcId, verdict == Trust.ALLOW)
                                         if (verdict != Trust.ALLOW) continue
                                     }
                                     if (ack == "connected") {
@@ -138,11 +185,9 @@ class BeaconSender(
                                         lastPcName = json.optString("pc_name", "电脑")
                                         lastSharing = json.optBoolean("sharing", false)
                                     }
+                                } catch (_: SocketTimeoutException) {
+                                } catch (_: Exception) {
                                 }
-                            } catch (_: SocketTimeoutException) {
-                                break
-                            } catch (_: Exception) {
-                                break
                             }
                         }
 
@@ -159,12 +204,23 @@ class BeaconSender(
                         onTick("广播异常: ${e.message}")
                     }
 
+                    // 副卡已通但还没收到电脑确认时加快节奏，尽快让电脑发现本机
+                    val pause = if (p2pIpProvider().isNotEmpty() && System.currentTimeMillis() - lastConnectedAt > 7000L) 700L else 1600L
                     try {
-                        Thread.sleep(1600)
+                        synchronized(wakeLock) {
+                            if (!wakeRequested) wakeLock.wait(pause)
+                            wakeRequested = false
+                        }
                     } catch (_: InterruptedException) {
                         break
                     }
                 }
+                try {
+                    p2pSocket?.close()
+                } catch (_: Exception) {
+                }
+                p2pSocket = null
+                p2pSocketIp = ""
             }
         }.apply {
             isDaemon = true
@@ -232,6 +288,10 @@ class BeaconSender(
         ackListenerThread = null
         worker?.interrupt()
         worker = null
+    }
+
+    companion object {
+        const val P2P_GATEWAY = "192.168.137.1"
     }
 
     private fun buildPayload(): JSONObject = JSONObject().apply {

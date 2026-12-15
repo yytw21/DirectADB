@@ -1,7 +1,7 @@
 @echo off
 chcp 65001 >nul
 setlocal enabledelayedexpansion
-set "APK=%~dp0..\apk\DirectADB-v0.4.3.apk"
+set "APK=%~dp0..\apk\DirectADB-v0.4.4.apk"
 echo 正在检测已连接的 Android 设备...
 adb devices -l
 echo.

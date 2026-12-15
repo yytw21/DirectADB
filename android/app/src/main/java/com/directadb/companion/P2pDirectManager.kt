@@ -493,16 +493,22 @@ class P2pDirectManager(
 
     private fun queryP2pIpAndNotify() {
         Thread {
-            for (i in 1..5) {
+            // 电脑端 DHCP 分配地址有时要 5~10 秒；只等 2 秒会错过，导致心跳/信标不走副卡，一直卡在「等ADB」
+            for (i in 1..60) {
                 val ip = findP2pIp()
                 if (ip.isNotEmpty()) {
                     startKeepalive(ip)
                     onState(true, ip, "📡 P2P 副卡已直连 ($ip)，主网/5G 不断网")
                     return@Thread
                 }
-                Thread.sleep(400)
+                if (i == 4) onState(true, "", "📡 P2P 副卡已连接，正在获取地址...")
+                try {
+                    Thread.sleep(500)
+                } catch (_: InterruptedException) {
+                    return@Thread
+                }
             }
-            onState(true, "", "📡 P2P 副卡已连接")
+            onState(true, "", "📡 P2P 副卡已连接，但 30 秒内未拿到地址，请点重连")
         }.start()
     }
 
@@ -550,7 +556,7 @@ class P2pDirectManager(
                         sock.send(DatagramPacket(payload, payload.size, target, 37556))
                     } catch (_: Exception) {
                     }
-                    for (step in 1..25) {
+                    for (step in 1..KEEPALIVE_INTERVAL_SEC) {
                         if (!keepaliveRunning) break
                         Thread.sleep(1000)
                     }
@@ -631,5 +637,7 @@ class P2pDirectManager(
         private const val DISCOVERY_RESCAN_MS = 3_500L
         /** 前 6 次快连 + 18 次每 15 秒慢扫，总计覆盖 ~5 分钟电脑重启窗口。 */
         private const val MAX_RECONNECT_ATTEMPTS = 24
+        /** 副卡心跳间隔：25 秒太长，Windows 邻居表和射频省电都可能先把链路判死 */
+        private const val KEEPALIVE_INTERVAL_SEC = 8
     }
 }

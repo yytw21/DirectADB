@@ -88,6 +88,16 @@ class DeviceIpIndex:
                 ips = {ip for ip in re.findall(r"inet (\d+\.\d+\.\d+\.\d+)", out) if not ip.startswith("127.")}
                 self._ips[d.serial] = (d.transport_id, now, ips)
 
+    def ips_of(self, d: AdbDevice) -> Set[str]:
+        """该设备已知的全部 IP（IP:端口 序列号直接取；mDNS 序列号取缓存的手机网卡地址）。"""
+        if not d.is_tcp:
+            return set()
+        if "._tcp" not in d.serial:
+            host = d.serial.rpartition(":")[0]
+            return {host} if host else set()
+        cached = self._ips.get(d.serial)
+        return set(cached[2]) if cached else set()
+
     def matches(self, d: AdbDevice, ip: str) -> bool:
         if not ip or not d.is_tcp:
             return False
@@ -198,6 +208,11 @@ class AdbClient:
         msg = out or err
         ok = code == 0 and "successfully paired" in msg.lower()
         return ok, msg
+
+    def ping(self, serial: str, timeout: float = 3.0) -> bool:
+        """真正走一次 adbd 往返：断线后 `adb devices` 仍会显示 device 好几秒，不能只看它。"""
+        code, out, _ = self.run(["-s", serial, "shell", "echo", "ok"], timeout=timeout)
+        return code == 0 and "ok" in out
 
     def disconnect(self, target: Optional[str] = None) -> Tuple[bool, str]:
         args = ["disconnect", target] if target else ["disconnect"]
