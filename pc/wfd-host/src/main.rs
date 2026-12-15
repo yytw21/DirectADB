@@ -1,3 +1,4 @@
+use std::collections::{HashMap, HashSet};
 use std::env;
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -19,6 +20,7 @@ use windows::Devices::WiFiDirect::{
     WiFiDirectConnectionParameters,
     WiFiDirectConnectionRequest,
     WiFiDirectConnectionRequestedEventArgs,
+    WiFiDirectConnectionStatus,
     WiFiDirectDevice,
 };
 use windows::Foundation::TypedEventHandler;
@@ -145,7 +147,23 @@ fn pair_device(info: &DeviceInformation) -> windows::core::Result<String> {
     result
 }
 
-fn handle_request(req: WiFiDirectConnectionRequest, devices: Arc<Mutex<Vec<WiFiDirectDevice>>>) {
+struct PeerState {
+    devices: HashMap<String, WiFiDirectDevice>,
+    in_flight: HashSet<String>,
+    fail_cooldown: HashMap<String, Instant>,
+}
+
+impl PeerState {
+    fn new() -> Self {
+        Self {
+            devices: HashMap::new(),
+            in_flight: HashSet::new(),
+            fail_cooldown: HashMap::new(),
+        }
+    }
+}
+
+fn handle_request(req: WiFiDirectConnectionRequest, state: Arc<Mutex<PeerState>>) {
     let fail = |step: &str, e: windows::core::Error| {
         emit("PEER_FAILED", &[("step", step.to_string()), ("message", e.to_string())]);
     };
@@ -157,8 +175,28 @@ fn handle_request(req: WiFiDirectConnectionRequest, devices: Arc<Mutex<Vec<WiFiD
         Ok(v) => v,
         Err(e) => return fail("id", e),
     };
+    let id_str = id.to_string();
+    let peer_key = mac_of(&id_str).unwrap_or_else(|| id_str.clone());
     let name = info.Name().map(|s| s.to_string()).unwrap_or_default();
-    let registered = is_registered(&id.to_string()).unwrap_or(false);
+
+    // 去重与失败退避：防止同一台手机反复触发 30 秒 FromIdAsync 超时风暴把另一台已连手机踢断
+    {
+        if let Ok(mut st) = state.lock() {
+            if st.in_flight.contains(&peer_key) {
+                drop(req);
+                return;
+            }
+            if let Some(until) = st.fail_cooldown.get(&peer_key) {
+                if Instant::now() < *until {
+                    drop(req);
+                    return;
+                }
+            }
+            st.in_flight.insert(peer_key.clone());
+        }
+    }
+
+    let registered = is_registered(&id_str).unwrap_or(false);
     emit(
         "PEER_REQUEST",
         &[("name", name.clone()), ("registered", registered.to_string())],
@@ -172,14 +210,40 @@ fn handle_request(req: WiFiDirectConnectionRequest, devices: Arc<Mutex<Vec<WiFiD
         // 配对不成也继续：手机用主 Wi-Fi 连热点时本来就不需要配对
     }
 
-    match WiFiDirectDevice::FromIdAsync(&id).and_then(|op| op.get()) {
+    // 强制保持 PC 作为 Group Owner (intent=15)，避免多设备共存时触发 GO 重新协商踢断其他已连手机
+    let conn_result = (|| -> windows::core::Result<WiFiDirectDevice> {
+        let params = WiFiDirectConnectionParameters::new()?;
+        params.SetGroupOwnerIntent(15)?;
+        let methods = params.PreferenceOrderedConfigurationMethods()?;
+        methods.Clear()?;
+        methods.Append(WiFiDirectConfigurationMethod::PushButton)?;
+        WiFiDirectDevice::FromIdAsync2(&id, &params)?.get()
+    })();
+
+    match conn_result {
         Ok(dev) => {
             emit("PEER_CONNECTED", &[("name", name)]);
-            if let Ok(mut list) = devices.lock() {
-                list.push(dev);
+            if let Ok(mut st) = state.lock() {
+                st.in_flight.remove(&peer_key);
+                st.fail_cooldown.remove(&peer_key);
+                // 清理已断开的旧句柄，避免重复句柄堆积
+                st.devices.retain(|k, d| {
+                    k != &peer_key
+                        && d.ConnectionStatus()
+                            .map(|s| s == WiFiDirectConnectionStatus::Connected)
+                            .unwrap_or(false)
+                });
+                st.devices.insert(peer_key, dev);
             }
         }
-        Err(e) => fail("connect", e),
+        Err(e) => {
+            fail("connect", e);
+            if let Ok(mut st) = state.lock() {
+                st.in_flight.remove(&peer_key);
+                st.fail_cooldown
+                    .insert(peer_key, Instant::now() + Duration::from_secs(20));
+            }
+        }
     }
     drop(req); // 请求对象必须保留到这里，提前释放等于拒绝连接
 }
@@ -187,8 +251,8 @@ fn handle_request(req: WiFiDirectConnectionRequest, devices: Arc<Mutex<Vec<WiFiD
 fn run_host(ssid: &str, password: &str) -> Result<(), String> {
     let publisher = WiFiDirectAdvertisementPublisher::new().map_err(|e| e.to_string())?;
     let listener = WiFiDirectConnectionListener::new().map_err(|e| e.to_string())?;
-    let connected_devices: Arc<Mutex<Vec<WiFiDirectDevice>>> = Arc::new(Mutex::new(Vec::new()));
-    let connected_devices_cb = Arc::clone(&connected_devices);
+    let peer_state: Arc<Mutex<PeerState>> = Arc::new(Mutex::new(PeerState::new()));
+    let peer_state_cb = Arc::clone(&peer_state);
 
     let handler = TypedEventHandler::<WiFiDirectConnectionListener, WiFiDirectConnectionRequestedEventArgs>::new(
         move |_sender, args| {
@@ -196,8 +260,8 @@ fn run_host(ssid: &str, password: &str) -> Result<(), String> {
                 match args.GetConnectionRequest() {
                     Ok(req) => {
                         // 配对可能要几秒，放到独立线程，避免挡住其他手机的请求
-                        let devices = Arc::clone(&connected_devices_cb);
-                        thread::spawn(move || handle_request(req, devices));
+                        let st = Arc::clone(&peer_state_cb);
+                        thread::spawn(move || handle_request(req, st));
                     }
                     Err(e) => emit("PEER_FAILED", &[("step", "request".into()), ("message", e.to_string())]),
                 }
@@ -304,8 +368,8 @@ fn run_host(ssid: &str, password: &str) -> Result<(), String> {
     }
 
     let _ = listener.RemoveConnectionRequested(token);
-    if let Ok(mut list) = connected_devices.lock() {
-        for dev in list.drain(..) {
+    if let Ok(mut st) = peer_state.lock() {
+        for (_, dev) in st.devices.drain() {
             let _ = dev.Close();
         }
     }
