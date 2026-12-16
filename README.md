@@ -98,6 +98,8 @@
 DirectADB/
 ├── README.md
 ├── LICENSE
+├── THIRD_PARTY_NOTICES.txt          # 第三方开源组件许可声明（licenses/generate.ps1 生成）
+├── licenses/                         # 生成许可声明用的配置与手写部分
 ├── apk/
 │   └── DirectADB-v0.4.4.apk          # 预编译 Android 伴侣 App
 ├── pc/
@@ -124,3 +126,14 @@ DirectADB/
   cargo build --release
   # 将 target/release/wfd-host.exe 复制到 pc/bin/wfd-host.exe
   ```
+- **如何重新打包 `DirectADB.exe`？**
+  ```powershell
+  cd pc
+  .\build-exe.ps1          # 用 python.org 的 Python 建干净虚拟环境后打包（不要用 Anaconda）
+  ```
+
+---
+
+## 许可证
+
+DirectADB 本身使用 [MIT 许可证](LICENSE)。安装包里附带的第三方开源组件（Python 运行库、Pillow、qrcode、scrcpy、FFmpeg、libusb、SDL3、adb、gnirehtet 等）的版权与许可全文见 [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt)。打包 exe 后运行 `licenses/generate.ps1` 可重新生成。

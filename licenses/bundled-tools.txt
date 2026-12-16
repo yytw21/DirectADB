@@ -1,0 +1,67 @@
+################################################################################
+# 3. bin\scrcpy  (scrcpy 5.0.1 Windows release, redistributed unmodified)
+################################################################################
+
+scrcpy (scrcpy.exe, scrcpy-server, scrcpy-noconsole.vbs, open_a_terminal_here.bat, icons)
+  Copyright (C) 2018 Genymobile
+  Copyright (C) 2018-2026 Romain Vimont
+  Licensed under the Apache License 2.0 (full text in the "Apache License 2.0" section below;
+  also shipped as bin\scrcpy\LICENSE.txt).
+  Source: https://github.com/Genymobile/scrcpy
+
+Android Debug Bridge (adb.exe, AdbWinApi.dll, AdbWinUsbApi.dll)
+  From Android SDK Platform-Tools, as shipped in the scrcpy release.
+  Copyright The Android Open Source Project. adb is licensed under the Apache License 2.0.
+  Source: https://android.googlesource.com/platform/packages/modules/adb
+
+SDL 3 (SDL3.dll)
+  Copyright (C) Sam Lantinga <slouken@libsdl.org>
+  Licensed under the zlib License:
+
+  This software is provided 'as-is', without any express or implied
+  warranty.  In no event will the authors be held liable for any damages
+  arising from the use of this software.
+
+  Permission is granted to anyone to use this software for any purpose,
+  including commercial applications, and to alter it and redistribute it
+  freely, subject to the following restrictions:
+
+  1. The origin of this software must not be misrepresented; you must not
+     claim that you wrote the original software. If you use this software
+     in a product, an acknowledgment in the product documentation would be
+     appreciated but is not required.
+  2. Altered source versions must be plainly marked as such, and must not be
+     misrepresented as being the original software.
+  3. This notice may not be removed or altered from any source distribution.
+
+  Source: https://github.com/libsdl-org/SDL
+
+FFmpeg (avcodec-63.dll, avformat-63.dll, avutil-61.dll, swresample-7.dll)
+  Copyright (C) the FFmpeg developers
+  Licensed under the GNU Lesser General Public License version 2.1 or later
+  (full text in the "GNU LGPL 2.1" section below). These DLLs are the LGPL build
+  of FFmpeg shipped with scrcpy 5.0.1; DirectADB does not modify them and only
+  runs scrcpy as a separate program. You may replace them with your own build.
+  Source code:
+    - FFmpeg: https://ffmpeg.org/download.html  (https://git.ffmpeg.org/ffmpeg.git)
+    - Exact build configuration used by scrcpy:
+      https://github.com/Genymobile/scrcpy/tree/v5.0.1/app/deps
+
+libusb (libusb-1.0.dll, version 1.0.30)
+  Copyright (C) the libusb project contributors
+  Licensed under the GNU Lesser General Public License version 2.1 or later
+  (full text in the "GNU LGPL 2.1" section below). Unmodified, as shipped with scrcpy.
+  Source code: https://github.com/libusb/libusb  (tag v1.0.30)
+
+Written offer: for at least three years after distribution, the DirectADB author will
+provide the complete corresponding source code of the LGPL components above on request,
+via https://github.com/yytw21/DirectADB/issues
+
+################################################################################
+# 4. bin\gnirehtet  (gnirehtet, Rust version, redistributed unmodified)
+################################################################################
+
+gnirehtet (gnirehtet.exe, gnirehtet.apk, gnirehtet-run.cmd)
+  Copyright (C) 2017 Genymobile
+  Licensed under the Apache License 2.0 (full text in the "Apache License 2.0" section below).
+  Source: https://github.com/Genymobile/gnirehtet

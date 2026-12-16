@@ -38,3 +38,6 @@ pc/DirectADB.spec
 *.jks
 *.keystore
 keystore.properties
+
+# Clean build venv (pc/build-exe.ps1)
+pc/.venv-build/
