@@ -99,9 +99,9 @@ class MainActivity : Activity(), ConnectionRuntime.UiBridge {
         bindInputWatchers()
 
         val currentVer = try {
-            packageManager.getPackageInfo(packageName, 0).versionName ?: "0.4.4"
+            packageManager.getPackageInfo(packageName, 0).versionName ?: "0.4.5"
         } catch (_: Exception) {
-            "0.4.4"
+            "0.4.5"
         }
         btnVersionUpdate.text = "无线ADB v$currentVer"
         btnVersionUpdate.setOnClickListener {

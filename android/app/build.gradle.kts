@@ -17,8 +17,8 @@ android {
         applicationId = "io.github.yytw21.directadb"
         minSdk = 26
         targetSdk = 35
-        versionCode = 11
-        versionName = "0.4.4"
+        versionCode = 12
+        versionName = "0.4.5"
     }
 
     signingConfigs {

@@ -19,7 +19,7 @@
   2. **专治疑难网络环境**：内置全局 VPN `/32` 静态路由保护、Android 11+ 免 USB 无线配对、USB 插入自动激活 `tcpip 5555`，以及一键 `scrcpy` 投屏。
   3. **双端确认，陌生设备连不上**：首次连接时手机和电脑都会弹窗显示对方信息，**两边都点「允许」才会建立 ADB 连接**；不认识的设备可取消或拉黑。允许过的设备会记住，之后自动连接。
 
-| 对比维度 | 传统无线 ADB / AS 无线调试 | 电脑普通热点直连 | **DirectADB (v0.4.4)** |
+| 对比维度 | 传统无线 ADB / AS 无线调试 | 电脑普通热点直连 | **DirectADB (v0.4.5)** |
 | :--- | :---: | :---: | :---: |
 | 电脑插网线 / AP 隔离可用 | ❌ | ✅ | ✅ |
 | 手机主 Wi-Fi 不断网 | ✅ | ❌（被顶掉） | ✅（走 `p2p0` 副卡） |
@@ -49,7 +49,7 @@
                  │   仅调试流量走 p2p0 副卡，主网 wlan0 / 5G 不断网
                  ▼
 +-------------------------------------------------------------------+
-|               Android 伴侣 App (DirectADB-v0.4.4.apk)               |
+|               Android 伴侣 App (DirectADB-v0.4.5.apk)               |
 |  - P2pDirectManager.kt: discoverPeers + WpsInfo.PBC 副卡直连      |
 |    (内置 25s UDP 心跳保活 + 断线 2.5s 自动退避重连)                |
 |  - BeaconSender.kt: 广播本机型号、ADB 端口及首次无线配对码         |
@@ -62,9 +62,9 @@
 ## 快速开始
 
 ### 1. 直接下载安装包（推荐 · 纯净电脑零依赖开箱即用）
-- **PC 端**：前往 [GitHub Releases](https://github.com/yytw21/DirectADB/releases) 下载 **`DirectADB-Setup-v0.4.4-x64.exe`**，双击一路「下一步 → 安装」即可。
+- **PC 端**：前往 [GitHub Releases](https://github.com/yytw21/DirectADB/releases) 下载 **`DirectADB-Setup-v0.4.5-x64.exe`**，双击一路「下一步 → 安装」即可。
   - 已完整内置 **Python 运行环境、`wfd-host.exe`、`adb.exe` 及 `scrcpy.exe`（含全部依赖 DLL）**，即使电脑从未装过 Python、Android SDK 或 scrcpy 也能直接连接与一键投屏！
-- **手机端**：下载安装 Release 中的 **`DirectADB-v0.4.4.apk`**（Android 10+，已在 OPPO ColorOS、小米 HyperOS 实测通过）。
+- **手机端**：下载安装 Release 中的 **`DirectADB-v0.4.5.apk`**（Android 10+，已在 OPPO ColorOS、小米 HyperOS 实测通过）。
 
 > *(开发者源码运行)*：如需直接运行源码，请安装 Python 3.9+ 后执行 `python pc/run_gui.py`。
 
@@ -78,7 +78,7 @@
    python pc/run_gui.py
    ```
    点击顶部 **「⚡ 一键启动并发直连」**。
-4. 手机端打开 **「无线ADB (DirectADB v0.4.4)」**，把刚才的配对端口和 6 位配对码填入下方 **「新电脑首次无数据线配对（可选）」** 输入框。
+4. 手机端打开 **「无线ADB (DirectADB v0.4.5)」**，把刚才的配对端口和 6 位配对码填入下方 **「新电脑首次无数据线配对（可选）」** 输入框。
 5. 依次点击手机端 **「📡 P2P 副卡直连电脑（不断原网/5G）」**（授予附近 WLAN/位置权限）和 **「⚡ 一键连接电脑」**，电脑端会自动完成 `adb pair` 信任配对并连上。
 
 > **首次连接会弹窗确认**：手机显示电脑名称，电脑显示手机型号、IP 和编号。确认是自己的设备、且两边编号一致后点 **「允许连接」**；不是自己的就点「取消」或「拉黑」。要撤销或解除拉黑：电脑端点 **「🛡 信任/黑名单」**，手机端点 **「🛡 已允许 / 已拉黑的电脑」**。
@@ -101,7 +101,7 @@ DirectADB/
 ├── THIRD_PARTY_NOTICES.txt          # 第三方开源组件许可声明（licenses/generate.ps1 生成）
 ├── licenses/                         # 生成许可声明用的配置与手写部分
 ├── apk/
-│   └── DirectADB-v0.4.4.apk          # 预编译 Android 伴侣 App
+│   └── DirectADB-v0.4.5.apk          # 预编译 Android 伴侣 App
 ├── pc/
 │   ├── run_gui.py                    # Windows 桌面 GUI 入口（推荐）
 │   ├── run_direct_adb.py             # CLI 命令行入口
