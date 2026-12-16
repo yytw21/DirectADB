@@ -1,0 +1,5 @@
+# Runtime + build dependencies for DirectADB.exe (see build-exe.ps1).
+# Keep THIRD_PARTY_NOTICES.txt in sync when changing these.
+pillow==12.2.0
+qrcode==8.2
+pyinstaller==6.22.3
