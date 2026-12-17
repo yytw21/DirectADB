@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import secrets
+import string
 import subprocess
 import sys
 import threading
@@ -32,6 +34,23 @@ def find_wfd_host_exe() -> Optional[Path]:
     return None
 
 
+_SSID_TAG_CHARS = string.ascii_uppercase + string.digits
+
+
+def session_ssid(ssid: str) -> str:
+    """默认热点名每次启动换一个两位标记（DIRECT-xx-DirectADB）。
+
+    手机会按「电脑 P2P 地址 + 热点名」保存持久组；名字不变时，Android 直接拿旧凭据重连（REINVOKE），
+    跳过 PBC 握手。一旦 Windows 丢了这台手机的配对记录，就会以 ASSOC-REJECT status 17 拒绝，
+    而电脑端连请求都收不到，只能永远失败。换名字后旧持久组对不上，手机会重新握手、Windows 重新配对。
+    用户自定义的热点名保持不变。
+    """
+    if ssid != DEFAULT_WFD_SSID:
+        return ssid
+    tag = "".join(secrets.choice(_SSID_TAG_CHARS) for _ in range(2))
+    return f"DIRECT-{tag}-DirectADB"
+
+
 @dataclass
 class WiFiDirectInfo:
     ssid: str
@@ -54,6 +73,7 @@ class WiFiDirectHost:
         password: str = DEFAULT_WFD_PASS,
         on_event: Optional[Callable[[dict], None]] = None,
     ) -> None:
+        self._requested_ssid = ssid
         self.ssid = ssid
         self.password = password
         self.on_event = on_event
@@ -67,6 +87,7 @@ class WiFiDirectHost:
         if self._proc and self._proc.poll() is None and self.info:
             return self.info
 
+        self.ssid = session_ssid(self._requested_ssid)
         exe = find_wfd_host_exe()
         if exe:
             cmd = [str(exe), "--ssid", self.ssid, "--password", self.password]

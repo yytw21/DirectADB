@@ -23,6 +23,7 @@ from .network import (
     detect_hotspot_phone,
     find_adapter_for_ip,
     get_arp_neighbors,
+    get_mobile_hotspot_state,
     get_network_snapshot,
     probe_tcp_port,
     sweep_subnet,
@@ -42,6 +43,8 @@ OFFLINE_GRACE_SEC = 15.0  # 设备掉成 offline 后先留给 adb 自带的重�
 HEALTH_INTERVAL_SEC = 5.0
 HEALTH_MAX_FAILS = 2
 WFD_PROBE_WINDOW_SEC = 25.0
+WFD_REBUILD_VERIFY_SEC = 30.0  # 热点关闭重建副卡组后，等这么久没有手机接入就再重建一次
+WFD_REBUILD_MAX_RETRIES = 2
 
 BG_CANVAS = "#F1F5F9"
 BG_CARD = "#FFFFFF"
@@ -101,6 +104,7 @@ class DirectAdbApp(tk.Tk):
         self._wfd_probe_until = 0.0
         self._wfd_probe_lock = threading.Lock()
         self._health_thread: Optional[threading.Thread] = None
+        self._wfd_last_connected = 0.0
 
         self.var_mode_status = tk.StringVar(value="待机中 · 点击左侧按钮一键连接手机")
         self.var_net_status = tk.StringVar(value="正在检测网卡...")
@@ -575,7 +579,8 @@ class DirectAdbApp(tk.Tk):
         threading.Thread(target=_task, daemon=True).start()
 
     def action_show_qr(self, ssid: Optional[str] = None, password: Optional[str] = None, note: str = "") -> None:
-        s = (ssid or self.var_ssid.get()).strip() or DEFAULT_WFD_SSID
+        live = self.wfd_host.info.ssid if self.wfd_host and self.wfd_host.info else ""
+        s = (ssid or live or self.var_ssid.get()).strip() or DEFAULT_WFD_SSID
         p = (password or self.var_pass.get()).strip() or DEFAULT_WFD_PASS
         if not s.startswith("DIRECT-"):
             s = f"DIRECT-DA-{s}"
@@ -817,8 +822,49 @@ class DirectAdbApp(tk.Tk):
 
             last_keepalive = time.time()
             last_wfd_heal = time.time()
+            last_hotspot_check = 0.0
+            hotspot_warned = False
+            rebuild_check_at = 0.0
+            rebuild_retries = 0
             while not self._worker_stop.is_set():
                 now = time.time()
+                # 热点开着时手机若先对电脑发起了 P2P 请求（Windows 移动热点本身也是 Wi-Fi Direct 组），
+                # Windows 会把这台手机挂在热点那边一阵子，之后对新副卡组的请求全被吞掉（电脑端收不到请求）。
+                # 重建后一段时间仍没有手机接入，就再重建一次组，实测可解开。
+                if rebuild_check_at and now >= rebuild_check_at:
+                    rebuild_check_at = 0.0
+                    if (
+                        self.wfd_host is not None
+                        and not hotspot_warned
+                        and self._wfd_last_connected < now - WFD_REBUILD_VERIFY_SEC
+                        and rebuild_retries < WFD_REBUILD_MAX_RETRIES
+                    ):
+                        rebuild_retries += 1
+                        if self._rebuild_wfd(f"{int(WFD_REBUILD_VERIFY_SEC)} 秒内没有手机接入副卡"):
+                            last_wfd_heal = time.time()
+                            rebuild_check_at = time.time() + WFD_REBUILD_VERIFY_SEC
+                if now - last_hotspot_check >= 8.0:
+                    last_hotspot_check = now
+                    hs = get_mobile_hotspot_state()
+                    if hs and hs[0]:
+                        if not hotspot_warned:
+                            hotspot_warned = True
+                            self._set_hint(
+                                f"⚠️ Windows「移动热点」已开启（{hs[2]}，{hs[1]} 台设备）。本机网卡同时只能开 1 个直连组，"
+                                "P2P 副卡无法使用：要用副卡请先关闭移动热点；手机已连该热点的话可继续用热点直连"
+                            )
+                            self.after(0, lambda: self.var_wfd_info.set("Wi-Fi Direct: 被「移动热点」占用，副卡不可用"))
+                    elif hotspot_warned:
+                        hotspot_warned = False
+                        # 热点占用期间 Windows 会把直连组的 GO 端口让给热点，热点关掉后旧组不会再广播
+                        # （publisher 状态却仍是 Started），手机搜不到电脑。必须重启 wfd-host 才能恢复。
+                        if self.wfd_host is not None and not self._worker_stop.is_set():
+                            if self._rebuild_wfd("移动热点已关闭"):
+                                last_wfd_heal = time.time()
+                                rebuild_check_at = time.time() + WFD_REBUILD_VERIFY_SEC
+                                rebuild_retries = 0
+                        else:
+                            self._set_hint("📡 移动热点已关闭，副卡通道恢复可用")
                 # wfd-host.exe 异常退出自动自愈守护
                 if (
                     self.wfd_host is not None
@@ -987,6 +1033,25 @@ class DirectAdbApp(tk.Tk):
         self.btn_stop.configure(state="disabled")
         self.btn_oneclick.configure(text="⚡ 一键启动并发直连", bg=ACCENT_BLUE, activebackground=ACCENT_BLUE_HOVER)
 
+    def _rebuild_wfd(self, reason: str) -> bool:
+        """停掉并重新建立 Wi-Fi Direct 组（默认热点名会换新），用于热点关闭后恢复副卡。"""
+        if self.wfd_host is None:
+            return False
+        self._set_hint(f"🔄 {reason}，正在重建 Wi-Fi Direct 副卡通道...")
+        try:
+            self.wfd_host.stop()
+            # 等 Windows 把 GO 端口从热点手里彻底收回再建组
+            self._worker_stop.wait(3.0)
+            if self._worker_stop.is_set():
+                return False
+            info = self.wfd_host.start()
+        except Exception as exc:
+            self._set_hint(f"⚠️ 重建副卡通道失败: {exc}（请点停止后重新一键启动）")
+            return False
+        self.after(0, lambda inf=info: self.var_wfd_info.set(f"Wi-Fi Direct 已就绪 | SSID: {inf.ssid} | 密码: {inf.password}"))
+        self._set_hint("📡 副卡通道已重建，手机会自动切回 P2P 副卡（也可手动点「P2P 副卡直连电脑」）")
+        return True
+
     def _on_wfd_event(self, evt: dict) -> None:
         """记录副卡连接过程；失败时在界面上说明，避免只看到手机一直等待。"""
         shown = {k: v for k, v in evt.items() if k != "password"}
@@ -1002,6 +1067,7 @@ class DirectAdbApp(tk.Tk):
             ok = evt.get("status") in ("Paired", "AlreadyPaired")
             self._set_hint(f"✅ {name} 副卡配对成功" if ok else f"⚠️ {name} 副卡配对未成功: {evt.get('status')}")
         elif etype == "PEER_CONNECTED":
+            self._wfd_last_connected = time.time()
             self._set_hint(f"✅ {name} 副卡已接入，正在连接 ADB...")
             self._probe_wfd_peers_soon()
         elif etype == "PEER_FAILED":

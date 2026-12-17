@@ -46,3 +46,20 @@ def test_sweep_subnet_probes_every_host_except_skipped(monkeypatch):
     hosts = {ip for ip, _ in probed}
     assert "192.168.137.1" not in hosts and "192.168.137.9" not in hosts
     assert len(probed) == (253 - 1) * 2  # .2~.254 去掉跳过的一个，两个不重复端口
+
+
+def test_parse_hotspot_state():
+    assert network.parse_hotspot_state("On|2|DESKTOP-SU5G6QF 9241\r\n") == (True, 2, "DESKTOP-SU5G6QF 9241")
+    assert network.parse_hotspot_state("Off|0|DESKTOP-A 1") == (False, 0, "DESKTOP-A 1")
+    assert network.parse_hotspot_state("") is None
+    assert network.parse_hotspot_state("garbage") is None
+
+
+def test_session_ssid_rotates_only_default():
+    from direct_adb import DEFAULT_WFD_SSID
+    from direct_adb.wifidirect import session_ssid
+    import re
+    names = {session_ssid(DEFAULT_WFD_SSID) for _ in range(30)}
+    assert all(re.fullmatch(r"DIRECT-[A-Z0-9]{2}-DirectADB", n) for n in names)
+    assert len(names) > 1
+    assert session_ssid("DIRECT-ZZ-MyLab") == "DIRECT-ZZ-MyLab"

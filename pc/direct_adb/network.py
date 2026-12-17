@@ -272,6 +272,41 @@ def sweep_subnet(
     return found
 
 
+def get_mobile_hotspot_state() -> Optional[Tuple[bool, int, str]]:
+    """Windows「移动热点」状态：(是否开启, 已连设备数, 热点名)；查询失败返回 None。
+
+    大多数网卡同时只能当 1 个 Wi-Fi Direct 组长（netsh 里的「P2P GO ports count: 1」），
+    移动热点开着时，wfd-host 的 DIRECT-P2-DirectADB 组根本发不出去，手机副卡必然连不上。
+    这里必须用 Windows PowerShell 5.1（powershell.exe）才能直接调用 WinRT 类型。
+    """
+    script = (
+        "$p=[Windows.Networking.Connectivity.NetworkInformation,Windows.Networking.Connectivity,ContentType=WindowsRuntime]"
+        "::GetInternetConnectionProfile(); if (-not $p) { exit 2 }; "
+        "$m=[Windows.Networking.NetworkOperators.NetworkOperatorTetheringManager,Windows.Networking.NetworkOperators,ContentType=WindowsRuntime]"
+        "::CreateFromConnectionProfile($p); "
+        "[Console]::OutputEncoding=[System.Text.UTF8Encoding]::new($false); "
+        "'{0}|{1}|{2}' -f $m.TetheringOperationalState, $m.ClientCount, $m.GetCurrentAccessPointConfiguration().Ssid"
+    )
+    try:
+        proc = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-Command", script],
+            capture_output=True,
+            timeout=8.0,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        return parse_hotspot_state(proc.stdout.decode("utf-8", errors="replace"))
+    except Exception:
+        return None
+
+
+def parse_hotspot_state(text: str) -> Optional[Tuple[bool, int, str]]:
+    line = text.strip().splitlines()[-1] if text.strip() else ""
+    parts = line.split("|", 2)
+    if len(parts) != 3 or not parts[1].strip().isdigit():
+        return None
+    return parts[0].strip().lower() in ("on", "intransition"), int(parts[1]), parts[2].strip()
+
+
 def probe_tcp_port(ip: str, port: int, timeout: float = 0.45) -> bool:
     """快速探测目标 IP:port 是否开放 TCP 监听。"""
     if not ip:

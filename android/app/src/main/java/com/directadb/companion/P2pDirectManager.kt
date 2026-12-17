@@ -5,6 +5,7 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.net.MacAddress
 import android.net.NetworkInfo
 import android.net.wifi.WpsInfo
 import android.net.wifi.p2p.WifiP2pConfig
@@ -50,6 +51,8 @@ class P2pDirectManager(
     private var wasConnected = false
     @Volatile
     private var reconnectScheduled = false
+    /** 连续因「附近有电脑热点、等 Wi-Fi 连上」而推迟重连的次数（每次 5 秒）。 */
+    private var hotspotWaitTicks = 0
     private var reconnectAttempts = 0
     @Volatile
     private var keepaliveRunning = false
@@ -63,6 +66,15 @@ class P2pDirectManager(
     private var autoReconnectRunnable: Runnable? = null
     private var discoveryFallbackRunnable: Runnable? = null
     private var discoveryRescanRunnable: Runnable? = null
+    /**
+     * false = 搜索电脑后走 PBC 按键握手：Windows 会收到连接请求并（重新）登记这台手机，始终用它；
+     * true = 用「热点名 + 密码」经 p2p0 加入电脑的组。实测 Windows 对没走过握手的 P2P 设备会直接拒绝关联
+     * （status 17），而且电脑端热点名每次启动都会变，所以只在系统拒绝发起 PBC 时才用。
+     */
+    @Volatile
+    private var usePassphraseFirst = false
+    @Volatile
+    private var passphraseAttempt = false
 
     private fun getLastGoAddr(): String {
         return appContext.getSharedPreferences("direct_adb_prefs", Context.MODE_PRIVATE)
@@ -270,6 +282,11 @@ class P2pDirectManager(
         }
 
         ensureReceiver()
+        if (mainWifiOnPcHotspot()) {
+            rememberPcHotspotSsid()
+            onState(false, "", "主 Wi-Fi 正连着电脑的热点。电脑网卡同时只能开一个直连组，要用副卡：先关闭电脑的「移动热点」，再在手机 WLAN 里断开该热点，然后点上方按钮")
+            return
+        }
         if (isAutoReconnect) {
             onState(false, "", "P2P 副卡断开，正在自动重连 ($reconnectAttempts/$MAX_RECONNECT_ATTEMPTS)...")
         } else {
@@ -281,14 +298,26 @@ class P2pDirectManager(
         pendingPass = passphrase
         pendingPeerConnect = true
 
-        // 先清理残留的持久化组与旧 P2P 组，再发起全信道 P2P 发现 + 直连
+        // 先清理残留的持久化组与旧 P2P 组，再连接
         clearPersistentGroups(mgr, ch)
-        mgr.removeGroup(ch, object : WifiP2pManager.ActionListener {
-            override fun onSuccess() {
+        val next = Runnable {
+            if (usePassphraseFirst) {
+                joinWithPassphrase(mgr, ch, formattedSsid, passphrase) {
+                    // 密码方式被系统直接拒绝：改走搜索 + PBC
+                    usePassphraseFirst = false
+                    pendingPeerConnect = true
+                    startDiscoveryOrFallback(mgr, ch, formattedSsid, passphrase)
+                }
+            } else {
                 startDiscoveryOrFallback(mgr, ch, formattedSsid, passphrase)
             }
+        }
+        mgr.removeGroup(ch, object : WifiP2pManager.ActionListener {
+            override fun onSuccess() {
+                next.run()
+            }
             override fun onFailure(reason: Int) {
-                startDiscoveryOrFallback(mgr, ch, formattedSsid, passphrase)
+                next.run()
             }
         })
     }
@@ -301,7 +330,26 @@ class P2pDirectManager(
         val delayMs = if (reconnectAttempts <= 6) 2500L else 15_000L
         val delaySec = if (delayMs == 2500L) "2.5" else "15"
         onState(false, "", "P2P 副卡断开，${delaySec} 秒后自动重连 ($reconnectAttempts/$MAX_RECONNECT_ATTEMPTS)...")
-        val task = Runnable {
+        lateinit var task: Runnable
+        task = Runnable {
+            if (!userDisconnected && mainWifiOnPcHotspot()) {
+                // 主 Wi-Fi 正连着电脑热点：电脑的直连组此时被热点占着，重连只会白白失败，
+                // 还可能让 Windows 卡住这台手机后续的连接请求。暂停计数，等手机离开热点再连。
+                rememberPcHotspotSsid()
+                hotspotWaitTicks = 0
+                onState(false, "", "已通过电脑热点直连；热点关闭后会自动切回 P2P 副卡")
+                mainHandler.postDelayed(task, 5_000L)
+                return@Runnable
+            }
+            if (!userDisconnected && hotspotWaitTicks < HOTSPOT_WAIT_MAX_TICKS && pcHotspotNearby()) {
+                // 电脑刚开了移动热点、手机 Wi-Fi 还没连上：此时发 P2P 请求会占住射频拖慢 Wi-Fi 入网，
+                // 而且请求会落到热点上，让 Windows 之后一阵子都不理这台手机。先等 Wi-Fi 连热点。
+                hotspotWaitTicks += 1
+                onState(false, "", "发现电脑的移动热点，正在等 Wi-Fi 连上它...")
+                mainHandler.postDelayed(task, 5_000L)
+                return@Runnable
+            }
+            hotspotWaitTicks = 0
             reconnectScheduled = false
             autoReconnectRunnable = null
             if (!userDisconnected && pendingSsid.isNotEmpty() && findP2pIp().isEmpty()) {
@@ -363,6 +411,13 @@ class P2pDirectManager(
                             onState(false, "", "附近只有已拉黑的电脑，未连接")
                             return@Runnable
                         }
+                        if (formattedSsid == DEFAULT_PC_SSID) {
+                            // 电脑端默认热点名每次启动都会变（DIRECT-xx-DirectADB），按旧名字加入必然失败，继续搜索即可
+                            Log.d("P2pDirect", "No P2P peer found in ${DISCOVERY_TIMEOUT_MS / 1000}s, retry discovery")
+                            onState(false, "", "没搜到电脑的副卡信号：请确认电脑端已一键启动，且电脑「移动热点」已关闭")
+                            if (reconnectAttempts < MAX_RECONNECT_ATTEMPTS) scheduleAutoReconnect()
+                            return@Runnable
+                        }
                         Log.d("P2pDirect", "No P2P peer found in ${DISCOVERY_TIMEOUT_MS / 1000}s, fallback to SSID+Passphrase")
                         val config = WifiP2pConfig.Builder()
                             .setNetworkName(formattedSsid)
@@ -387,6 +442,27 @@ class P2pDirectManager(
         })
     }
 
+    /** 用热点名 + 密码经 p2p0 加入电脑已建好的组：只需密码，不依赖 Windows 的 Wi-Fi Direct 配对记录。 */
+    @SuppressLint("MissingPermission")
+    private fun joinWithPassphrase(
+        mgr: WifiP2pManager,
+        ch: WifiP2pManager.Channel,
+        formattedSsid: String,
+        passphrase: String,
+        onFail: () -> Unit
+    ) {
+        pendingPeerConnect = false
+        currentTargetAddr = ""
+        onState(false, "", "正在用热点密码通过 P2P 副卡加入 $formattedSsid ...")
+        val config = WifiP2pConfig.Builder()
+            .setNetworkName(formattedSsid)
+            .setPassphrase(passphrase)
+            .enablePersistentMode(false)
+            .build()
+        Log.d("P2pDirect", "Joining $formattedSsid by passphrase")
+        doConnect(mgr, ch, config, formattedSsid, onFail, viaPassphrase = true)
+    }
+
     private fun connectPeer(
         mgr: WifiP2pManager,
         ch: WifiP2pManager.Channel,
@@ -394,16 +470,19 @@ class P2pDirectManager(
         address: String,
         onFail: (() -> Unit)? = null
     ) {
-        val cfg = WifiP2pConfig().apply {
-            deviceAddress = address
+        // 必须是「临时组」：否则系统会拿手机里存的旧持久组凭据直接关联，跳过 PBC 握手，
+        // Windows 不认识这台手机就以 ASSOC-REJECT status 17 拒绝，电脑端连请求都收不到。
+        // 以前用反射改隐藏字段 netId，Android 15 起被 hiddenapi 拦截而静默失效；这里改用官方 Builder。
+        val cfg = try {
+            WifiP2pConfig.Builder()
+                .setDeviceAddress(MacAddress.fromString(address))
+                .enablePersistentMode(false)
+                .build()
+        } catch (_: Throwable) {
+            WifiP2pConfig().apply { deviceAddress = address }
+        }.apply {
             wps.setup = WpsInfo.PBC
             groupOwnerIntent = 0
-        }
-        try {
-            val netIdField = WifiP2pConfig::class.java.getDeclaredField("netId")
-            netIdField.isAccessible = true
-            netIdField.setInt(cfg, -1) // NETWORK_ID_TEMPORARY: 强制全新 PBC 协商，避免复用失效持久化组
-        } catch (_: Throwable) {
         }
         Log.d("P2pDirect", "Connecting via peer discovery to $name ($address)")
         doConnect(mgr, ch, cfg, name, onFail)
@@ -429,17 +508,19 @@ class P2pDirectManager(
         ch: WifiP2pManager.Channel,
         config: WifiP2pConfig,
         ssid: String,
-        onFail: (() -> Unit)? = null
+        onFail: (() -> Unit)? = null,
+        viaPassphrase: Boolean = false
     ) {
         cancelHandshakeTimeout()
         connectingInProgress = true
+        passphraseAttempt = viaPassphrase
         mgr.connect(ch, config, object : WifiP2pManager.ActionListener {
             override fun onSuccess() {
                 onState(false, "", "正在等待电脑响应（还没连上）...")
                 val timeoutTask = Runnable {
                     connectingInProgress = false
                     if (findP2pIp().isEmpty() && !userDisconnected) {
-                        Log.d("P2pDirect", "Handshake 12s timeout for $ssid ($currentTargetAddr), cancelling")
+                        Log.d("P2pDirect", "Handshake timeout for $ssid ($currentTargetAddr), cancelling")
                         if (currentTargetAddr.isNotEmpty()) {
                             failedPeerAddrs.add(currentTargetAddr.lowercase())
                         }
@@ -456,11 +537,12 @@ class P2pDirectManager(
                     }
                 }
                 handshakeTimeoutRunnable = timeoutTask
-                mainHandler.postDelayed(timeoutTask, 12000L)
+                // 密码加入要先扫描找到组再做 WPA2 握手和 DHCP，比 PBC 慢，多给一些时间
+                mainHandler.postDelayed(timeoutTask, if (viaPassphrase) 20_000L else 12_000L)
 
                 // 延迟查询一次 IP，防止部分 ROM 广播延迟
                 Thread {
-                    for (i in 1..6) {
+                    for (i in 1..(if (viaPassphrase) 26 else 16)) {
                         Thread.sleep(700)
                         val ip = findP2pIp()
                         if (ip.isNotEmpty()) {
@@ -585,13 +667,42 @@ class P2pDirectManager(
 
     private fun findP2pIp(): String {
         val list = NetworkHelper.getLocalIpv4List()
-        for ((iface, ip) in list) {
-            if (iface.contains("p2p", ignoreCase = true) || ip.startsWith("192.168.137.")) {
-                return ip
-            }
-        }
-        return ""
+        list.firstOrNull { (iface, _) -> iface.contains("p2p", ignoreCase = true) }?.let { return it.second }
+        // 个别 ROM 的副卡接口名不含 p2p；但主 Wi-Fi(wlan0) 连着电脑热点时也是 192.168.137.x，不能算副卡
+        return list.firstOrNull { (iface, ip) -> ip.startsWith("192.168.137.") && iface != "wlan0" }?.second ?: ""
     }
+
+    /** 主 Wi-Fi 正连着电脑的热点（同一个组）：此时副卡再加入同一个组通常会失败。 */
+    private val prefs by lazy { appContext.getSharedPreferences("p2p_direct", Context.MODE_PRIVATE) }
+
+    /** 记下电脑移动热点的名字（手机连上它时），以后据此判断电脑是否开着热点。 */
+    @Suppress("DEPRECATION")
+    private fun rememberPcHotspotSsid() {
+        val wm = appContext.getSystemService(Context.WIFI_SERVICE) as? android.net.wifi.WifiManager ?: return
+        val ssid = try { wm.connectionInfo?.ssid?.trim('"').orEmpty() } catch (_: Throwable) { "" }
+        if (ssid.isNotEmpty() && ssid != "<unknown ssid>" && ssid != prefs.getString("pc_hotspot_ssid", "")) {
+            prefs.edit().putString("pc_hotspot_ssid", ssid).apply()
+        }
+    }
+
+    /** 最近 20 秒的 Wi-Fi 扫描里能看到电脑的移动热点（且手机还没连上它）。 */
+    @SuppressLint("MissingPermission")
+    private fun pcHotspotNearby(): Boolean {
+        val ssid = prefs.getString("pc_hotspot_ssid", "").orEmpty()
+        if (ssid.isEmpty()) return false
+        val wm = appContext.getSystemService(Context.WIFI_SERVICE) as? android.net.wifi.WifiManager ?: return false
+        if (!wm.isWifiEnabled) return false
+        val nowUs = android.os.SystemClock.elapsedRealtime() * 1000
+        return try {
+            @Suppress("DEPRECATION")
+            wm.scanResults.any { it.SSID == ssid && nowUs - it.timestamp < 20_000_000L }
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    private fun mainWifiOnPcHotspot(): Boolean =
+        NetworkHelper.getLocalIpv4List().any { (iface, ip) -> iface == "wlan0" && ip.startsWith("192.168.137.") }
 
     /** 用户在确认框点了取消：本次不再连这台，下次点击会尝试附近其他电脑。 */
     fun declinePeer(address: String) {
@@ -632,6 +743,10 @@ class P2pDirectManager(
     }
 
     companion object {
+        /** 电脑端默认热点名：电脑每次启动会把它换成 DIRECT-xx-DirectADB，所以不能拿它直接按名字加入。 */
+        private const val DEFAULT_PC_SSID = "DIRECT-P2-DirectADB"
+        /** 看到电脑热点时最多等 Wi-Fi 连它 8×5 秒，之后照常重连 P2P。 */
+        private const val HOTSPOT_WAIT_MAX_TICKS = 8
         /** 搜索电脑的超时窗口（12 秒内每 3.5 秒全信道补扫一次，搜到立即连接）。 */
         private const val DISCOVERY_TIMEOUT_MS = 12_000L
         private const val DISCOVERY_RESCAN_MS = 3_500L
