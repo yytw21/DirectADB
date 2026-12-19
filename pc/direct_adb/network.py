@@ -101,21 +101,24 @@ class NetworkSnapshot:
         return [a for a in self.adapters if a.is_vpn and a.is_up]
 
 
-def _run_ps_json(ps_script: str, timeout: float = 8.0):
+def _run_ps_json(ps_script: str, timeout: float = 15.0):
     wrapped = (
         "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); "
         "$OutputEncoding = [System.Text.UTF8Encoding]::new($false); "
         + ps_script
     )
-    proc = subprocess.run(
-        ["powershell.exe", "-NoProfile", "-Command", wrapped],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=timeout,
-        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-    )
+    try:
+        proc = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-Command", wrapped],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except Exception:
+        return None
     if proc.returncode != 0 or not proc.stdout.strip():
         return None
     try:

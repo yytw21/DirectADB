@@ -750,9 +750,19 @@ class DirectAdbApp(tk.Tk):
             self._health_thread.start()
 
     def _run_worker(self, mode: str) -> None:
+        try:
+            self._run_worker_inner(mode)
+        except Exception as exc:
+            self._set_hint(f"⚠️ 后台服务异常: {exc}")
+            self._on_wfd_event({"type": "WORKER_ERROR", "message": str(exc)})
+            self.after(0, self._reset_buttons)
+
+    def _run_worker_inner(self, mode: str) -> None:
         assert self.adb is not None
         port = self._get_port()
-        snap = get_network_snapshot()
+        # direct 并发直连且非复用模式时，无需先等 PowerShell 慢查网卡，直接秒启 wfd-host.exe
+        need_init_snap = mode != "direct" or self.var_reuse_wfd.get()
+        snap = get_network_snapshot() if need_init_snap else None
 
         if mode == "oneclick":
             self._set_hint("正在自动监听手机信标 + mDNS 无线调试 + 热点/并发网卡（不改电脑网络）")
@@ -788,7 +798,7 @@ class DirectAdbApp(tk.Tk):
             self.after(0, self._reset_buttons)
             return
 
-        actual_mode = ("hotspot" if detect_hotspot_phone(snap, adb_port=port) else "direct") if mode == "auto" else mode
+        actual_mode = ("hotspot" if (snap and detect_hotspot_phone(snap, adb_port=port)) else "direct") if mode == "auto" else mode
 
         if actual_mode == "hotspot":
             self.after(0, lambda: self.var_wfd_info.set("Wi-Fi Direct: 已跳过（手机热点直连模式）"))
@@ -803,7 +813,7 @@ class DirectAdbApp(tk.Tk):
                     self._handle_discovered_phone(DiscoveredPhone(ip=ip, adb_port=mport, source="mDNS无线调试", device_id=f"mdns:{name}"))
                 self._worker_stop.wait(2.5)
         else:
-            existing_wfd = snap.active_wifidirect
+            existing_wfd = snap.active_wifidirect if snap else None
             if self.var_reuse_wfd.get() and existing_wfd and existing_wfd.ipv4:
                 self.after(0, lambda: self.var_wfd_info.set(f"Wi-Fi Direct: 复用现有通道 {existing_wfd.ipv4}"))
             else:
@@ -814,7 +824,7 @@ class DirectAdbApp(tk.Tk):
                 )
                 try:
                     info = self.wfd_host.start()
-                    deprioritize_wifidirect_adapters()
+                    threading.Thread(target=deprioritize_wifidirect_adapters, daemon=True).start()
                     self.after(0, lambda: self.var_wfd_info.set(f"Wi-Fi Direct 已就绪 | SSID: {info.ssid} | 密码: {info.password}"))
                     self._set_hint("📡 Wi-Fi Direct 并发通道已就绪，手机可直接点击「P2P 副卡直连电脑」")
                 except Exception as exc:
