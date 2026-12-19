@@ -16,7 +16,8 @@ $vpy = Join-Path $venv "Scripts\python.exe"
 & $vpy -m pip install --disable-pip-version-check -q -r requirements-build.txt
 if ($LASTEXITCODE -ne 0) { throw "pip install failed" }
 
-& $vpy -m PyInstaller --noconfirm --clean --onefile --windowed --name DirectADB `
+& $vpy -m PyInstaller --noconfirm --clean --onefile --windowed --uac-admin --name DirectADB `
+    --icon "assets\wireless-adb.ico" `
     --add-data "scripts;scripts" --add-data "assets;assets" run_gui.py
 if ($LASTEXITCODE -ne 0) { throw "PyInstaller failed" }
 Write-Host "Built: $PSScriptRoot\dist\DirectADB.exe"
