@@ -20,6 +20,49 @@ def is_admin() -> bool:
         return False
 
 
+def deprioritize_wifidirect_adapters(metric: int = 500) -> Tuple[bool, str]:
+    """调高所有 Microsoft Wi-Fi Direct 虚拟网卡的接口跃点数（默认 500）。
+
+    Windows 默认给 Wi-Fi Direct 虚拟网卡分配比 WLAN 更低的自动跃点（如 25 < 35），
+    会导致 Clash / FlClash / Mihomo / sing-box 的 TUN 自动选网卡（auto-detect-interface）
+    误选该虚拟网卡作为出站口而整机断网。调高跃点仅降低其默认出站优先级，
+    不影响 192.168.137.0/24 手机直连路由，且写入注册表后长期生效。
+    """
+    metric = max(200, min(int(metric), 9999))
+    if not is_admin():
+        return False, "当前非管理员权限，跳过自动调高 Wi-Fi Direct 虚拟网卡跃点。"
+    ps = (
+        "$wfd = Get-NetAdapter -IncludeHidden -ErrorAction SilentlyContinue | "
+        "Where-Object { $_.InterfaceDescription -like '*Wi-Fi Direct Virtual Adapter*' }; "
+        "$changed = 0; "
+        "foreach ($a in $wfd) { "
+        "  $cur = Get-NetIPInterface -InterfaceIndex $a.ifIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue; "
+        f"  if ($cur -and ($cur.AutomaticMetric -eq 'Enabled' -or $cur.InterfaceMetric -lt {metric})) {{ "
+        f"    Set-NetIPInterface -InterfaceIndex $a.ifIndex -AddressFamily IPv4 -InterfaceMetric {metric} -ErrorAction SilentlyContinue; "
+        f"    Set-NetIPInterface -InterfaceIndex $a.ifIndex -AddressFamily IPv6 -InterfaceMetric {metric} -ErrorAction SilentlyContinue; "
+        "    $changed++; "
+        "  } "
+        "} "
+        "Write-Output $changed"
+    )
+    try:
+        proc = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-Command", ps],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=8.0,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        if proc.returncode == 0:
+            n = proc.stdout.strip()
+            return True, f"已将 Wi-Fi Direct 虚拟网卡跃点设为 {metric}（更新 {n or '0'} 个接口），避免与代理 TUN 自动选网卡冲突。"
+        return False, proc.stderr.strip() or "调整 Wi-Fi Direct 虚拟网卡跃点失败。"
+    except Exception as exc:
+        return False, str(exc)
+
+
 def normalize_ipv4(value: object) -> Optional[str]:
     """返回规范化的 IPv4 字符串；非法输入返回 None。拼进命令行前必须先过这里。"""
     try:

@@ -34,7 +34,7 @@ from .trust import CANCEL, TrustGate
 from .trust_dialog import ConfirmPhoneDialog, TrustListDialog
 from .updater import GITHUB_RELEASES_PAGE, fetch_latest_release, is_newer_version
 from .usb_watcher import UsbAutoActivator
-from .vpn_route import VpnRouteManager, is_admin
+from .vpn_route import VpnRouteManager, deprioritize_wifidirect_adapters, is_admin
 from .wifidirect import WiFiDirectHost, find_wfd_host_exe
 
 HISTORY_FILE = Path.home() / ".direct_adb_history.json"
@@ -814,6 +814,7 @@ class DirectAdbApp(tk.Tk):
                 )
                 try:
                     info = self.wfd_host.start()
+                    deprioritize_wifidirect_adapters()
                     self.after(0, lambda: self.var_wfd_info.set(f"Wi-Fi Direct 已就绪 | SSID: {info.ssid} | 密码: {info.password}"))
                     self._set_hint("📡 Wi-Fi Direct 并发通道已就绪，手机可直接点击「P2P 副卡直连电脑」")
                 except Exception as exc:
