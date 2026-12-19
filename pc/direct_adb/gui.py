@@ -1077,23 +1077,42 @@ class DirectAdbApp(tk.Tk):
         elif etype == "PEER_FAILED":
             self._set_hint(f"⚠️ 副卡连接失败（{evt.get('step')}）: {evt.get('message')}")
 
-    def stop_service(self) -> None:
+    def stop_service(self, blocking: bool = False) -> None:
         self._running = False
         self._worker_stop.set()
-        if self.beacon_listener:
-            self.beacon_listener.stop()
-            self.beacon_listener = None
-        if self.wfd_host:
-            self.wfd_host.stop()
-            self.wfd_host = None
-            cleanup_leftover_ics()
-        self.route_mgr.cleanup_all()
+        beacon = self.beacon_listener
+        self.beacon_listener = None
+        wfd = self.wfd_host
+        self.wfd_host = None
         for dlg in self._confirm_dialogs:
             if dlg.winfo_exists():
                 dlg.answer(CANCEL)
-        self.var_wfd_info.set("Wi-Fi Direct 并发通道: 已停止")
-        self._reset_buttons()
-        self._set_hint("服务已停止")
+        self.var_wfd_info.set("Wi-Fi Direct 并发通道: 正在停止...")
+        self.btn_stop.configure(state="disabled")
+        self.btn_oneclick.configure(state="disabled")
+        self._set_hint("⏳ 正在停止并发通道并清理网络状态...")
+
+        def _cleanup() -> None:
+            if beacon:
+                beacon.stop()
+            if wfd:
+                wfd.stop()
+                cleanup_leftover_ics()
+            self.route_mgr.cleanup_all()
+            if not blocking:
+                def _finish_ui() -> None:
+                    if not self.winfo_exists():
+                        return
+                    self.var_wfd_info.set("Wi-Fi Direct 并发通道: 已停止")
+                    self.btn_oneclick.configure(state="normal")
+                    self._reset_buttons()
+                    self._set_hint("服务已停止")
+                self.after(0, _finish_ui)
+
+        if blocking:
+            _cleanup()
+        else:
+            threading.Thread(target=_cleanup, name="stop-cleanup", daemon=True).start()
 
     def action_check_update(self) -> None:
         self.btn_version.configure(text="⏳ 检查中...", state="disabled")
@@ -1137,7 +1156,7 @@ class DirectAdbApp(tk.Tk):
 
     def _on_close(self) -> None:
         self.net_sharer.shutdown_all(self.adb)
-        self.stop_service()
+        self.stop_service(blocking=True)
         if self.usb_watcher:
             self.usb_watcher.stop()
         self.destroy()
