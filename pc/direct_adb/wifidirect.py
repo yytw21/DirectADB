@@ -37,18 +37,33 @@ def find_wfd_host_exe() -> Optional[Path]:
 _SSID_TAG_CHARS = string.ascii_uppercase + string.digits
 
 
-def session_ssid(ssid: str) -> str:
-    """默认热点名每次启动换一个两位标记（DIRECT-xx-DirectADB）。
+def query_host(flag: str, timeout: float) -> Optional[dict]:
+    """让 wfd-host.exe 做一次性查询（--hotspot-state），失败返回 None。"""
+    exe = find_wfd_host_exe()
+    if not exe:
+        return None
+    try:
+        proc = subprocess.run(
+            [str(exe), flag],
+            capture_output=True,
+            timeout=timeout,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        return json.loads(proc.stdout.decode("utf-8", errors="replace").strip().splitlines()[-1])
+    except (OSError, subprocess.SubprocessError, ValueError, IndexError):
+        return None
 
-    手机会按「电脑 P2P 地址 + 热点名」保存持久组；名字不变时，Android 直接拿旧凭据重连（REINVOKE），
-    跳过 PBC 握手。一旦 Windows 丢了这台手机的配对记录，就会以 ASSOC-REJECT status 17 拒绝，
-    而电脑端连请求都收不到，只能永远失败。换名字后旧持久组对不上，手机会重新握手、Windows 重新配对。
-    用户自定义的热点名保持不变。
+
+def session_ssid(requested: str) -> str:
+    """默认组名每次启动都换新，用户自定义的组名原样使用。
+
+    固定组名实测不可靠：手机会用旧凭据快速重连，如果正好赶在副卡刚启动的 1 秒内，Windows 会卡住不应答，
+    等手机取消后又把配对记录删掉。从此手机一直被拒绝（ASSOC-REJECT 17），而电脑端收不到任何请求，无法察觉。
+    换新名字后手机每次都会重新配对，稳定在 4 秒左右。
     """
-    if ssid != DEFAULT_WFD_SSID:
-        return ssid
-    tag = "".join(secrets.choice(_SSID_TAG_CHARS) for _ in range(2))
-    return f"DIRECT-{tag}-DirectADB"
+    if requested != DEFAULT_WFD_SSID:
+        return requested
+    return "DIRECT-" + "".join(secrets.choice(_SSID_TAG_CHARS) for _ in range(2)) + "-DirectADB"
 
 
 @dataclass
@@ -88,6 +103,7 @@ class WiFiDirectHost:
             return self.info
 
         self.ssid = session_ssid(self._requested_ssid)
+        self.info = None
         exe = find_wfd_host_exe()
         if exe:
             cmd = [str(exe), "--ssid", self.ssid, "--password", self.password]

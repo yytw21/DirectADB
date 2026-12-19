@@ -48,18 +48,34 @@ def test_sweep_subnet_probes_every_host_except_skipped(monkeypatch):
     assert len(probed) == (253 - 1) * 2  # .2~.254 去掉跳过的一个，两个不重复端口
 
 
-def test_parse_hotspot_state():
-    assert network.parse_hotspot_state("On|2|DESKTOP-SU5G6QF 9241\r\n") == (True, 2, "DESKTOP-SU5G6QF 9241")
-    assert network.parse_hotspot_state("Off|0|DESKTOP-A 1") == (False, 0, "DESKTOP-A 1")
-    assert network.parse_hotspot_state("") is None
-    assert network.parse_hotspot_state("garbage") is None
+def test_native_snapshot_is_fast_and_sane():
+    import time
+
+    t = time.monotonic()
+    snap = network.get_network_snapshot()
+    assert time.monotonic() - t < 0.5
+    assert snap.adapters and all(a.if_index > 0 and a.name for a in snap.adapters)
+    assert all(not a.ipv4.startswith("169.254.") for a in snap.adapters)
+
+
+def test_hotspot_state_does_not_wake_service(monkeypatch):
+    from direct_adb import wifidirect
+
+    calls = []
+    monkeypatch.setattr(wifidirect, "query_host", lambda flag, timeout: calls.append(flag) or
+                        {"type": "HOTSPOT", "on": "true", "clients": "2", "ssid": "PC 1"})
+    monkeypatch.setattr(network.winnet, "service_running", lambda name: False)
+    assert network.get_mobile_hotspot_state() == (False, 0, "")
+    assert calls == []
+    monkeypatch.setattr(network.winnet, "service_running", lambda name: True)
+    assert network.get_mobile_hotspot_state() == (True, 2, "PC 1")
 
 
 def test_session_ssid_rotates_only_default():
     from direct_adb import DEFAULT_WFD_SSID
     from direct_adb.wifidirect import session_ssid
-    import re
-    names = {session_ssid(DEFAULT_WFD_SSID) for _ in range(30)}
-    assert all(re.fullmatch(r"DIRECT-[A-Z0-9]{2}-DirectADB", n) for n in names)
-    assert len(names) > 1
+
+    names = {session_ssid(DEFAULT_WFD_SSID) for _ in range(40)}
+    assert len(names) > 20
+    assert all(len(n) == len(DEFAULT_WFD_SSID) and n.startswith("DIRECT-") for n in names)
     assert session_ssid("DIRECT-ZZ-MyLab") == "DIRECT-ZZ-MyLab"

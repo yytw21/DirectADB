@@ -14,6 +14,7 @@ import android.net.wifi.p2p.WifiP2pManager
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.util.Log
 import java.net.DatagramPacket
 import java.net.DatagramSocket
@@ -54,6 +55,9 @@ class P2pDirectManager(
     /** 连续因「附近有电脑热点、等 Wi-Fi 连上」而推迟重连的次数（每次 5 秒）。 */
     private var hotspotWaitTicks = 0
     private var reconnectAttempts = 0
+    /** 连续握手超时次数，连上后清零。 */
+    private var handshakeFails = 0
+    private var connectStartedAt = 0L
     @Volatile
     private var keepaliveRunning = false
     private var keepaliveThread: Thread? = null
@@ -188,7 +192,11 @@ class P2pDirectManager(
                                     }
                                     return@requestPeers
                                 }
-                                connectPeer(mgr, ch, target.deviceName, target.deviceAddress)
+                                if (reconnectAttempts > 0) {
+                                    connectAfterRefresh(mgr, ch, target.deviceName, target.deviceAddress)
+                                } else {
+                                    connectPeer(mgr, ch, target.deviceName, target.deviceAddress)
+                                }
                             }
                         }
                     }
@@ -203,6 +211,7 @@ class P2pDirectManager(
                             failedPeerAddrs.clear()
                             wasConnected = true
                             reconnectAttempts = 0
+                            handshakeFails = 0
                             manager?.let { m ->
                                 channel?.let { c ->
                                     m.requestGroupInfo(c) { grp ->
@@ -214,6 +223,14 @@ class P2pDirectManager(
                                 }
                             }
                             queryP2pIpAndNotify()
+                        } else if (connectingInProgress &&
+                            SystemClock.elapsedRealtime() - connectStartedAt >= JOIN_FAIL_MIN_MS
+                        ) {
+                            // 系统已判定这次入组失败，不用等满超时，马上重试
+                            handshakeTimeoutRunnable?.let { t ->
+                                cancelHandshakeTimeout()
+                                t.run()
+                            }
                         } else if (!pendingPeerConnect && !connectingInProgress && !awaitingConfirm) {
                             stopKeepalive()
                             if (wasConnected && !userDisconnected && pendingSsid.isNotEmpty() && reconnectAttempts < MAX_RECONNECT_ATTEMPTS) {
@@ -233,25 +250,6 @@ class P2pDirectManager(
             appContext.registerReceiver(rec, filter)
         }
         registered = true
-    }
-
-    /** 清理残留的持久化 P2P 组，防止小米 HyperOS 走 REINVOKE 跳过 PBC 握手导致电脑端拒绝关联。 */
-    private fun clearPersistentGroups(mgr: WifiP2pManager, ch: WifiP2pManager.Channel) {
-        try {
-            val method = WifiP2pManager::class.java.getMethod(
-                "deletePersistentGroup",
-                WifiP2pManager.Channel::class.java,
-                Int::class.javaPrimitiveType,
-                WifiP2pManager.ActionListener::class.java
-            )
-            for (netId in 0..16) {
-                try {
-                    method.invoke(mgr, ch, netId, null)
-                } catch (_: Throwable) {
-                }
-            }
-        } catch (_: Throwable) {
-        }
     }
 
     @SuppressLint("MissingPermission")
@@ -298,8 +296,6 @@ class P2pDirectManager(
         pendingPass = passphrase
         pendingPeerConnect = true
 
-        // 先清理残留的持久化组与旧 P2P 组，再连接
-        clearPersistentGroups(mgr, ch)
         val next = Runnable {
             if (usePassphraseFirst) {
                 joinWithPassphrase(mgr, ch, formattedSsid, passphrase) {
@@ -329,7 +325,8 @@ class P2pDirectManager(
         // 前 6 次每 2.5 秒快连；第 7~24 次每 15 秒慢扫（覆盖电脑重启约 5 分钟窗口）
         val delayMs = if (reconnectAttempts <= 6) 2500L else 15_000L
         val delaySec = if (delayMs == 2500L) "2.5" else "15"
-        onState(false, "", "P2P 副卡断开，${delaySec} 秒后自动重连 ($reconnectAttempts/$MAX_RECONNECT_ATTEMPTS)...")
+        val tip = if (handshakeFails >= 3) "\n一直连不上：请在电脑端点「重置副卡配对」后再试" else ""
+        onState(false, "", "P2P 副卡断开，${delaySec} 秒后自动重连 ($reconnectAttempts/$MAX_RECONNECT_ATTEMPTS)...$tip")
         lateinit var task: Runnable
         task = Runnable {
             if (!userDisconnected && mainWifiOnPcHotspot()) {
@@ -463,6 +460,24 @@ class P2pDirectManager(
         doConnect(mgr, ch, config, formattedSsid, onFail, viaPassphrase = true)
     }
 
+    /**
+     * 自动重连时电脑往往刚重启副卡、换了热点名，而系统里还留着上一个名字的搜索结果。
+     * 立刻连接会拿旧凭据去连已经不存在的组，白等一整个握手超时；先多搜一会儿，等结果刷新再连。
+     */
+    @SuppressLint("MissingPermission")
+    private fun connectAfterRefresh(mgr: WifiP2pManager, ch: WifiP2pManager.Channel, name: String, address: String) {
+        cancelHandshakeTimeout()
+        connectingInProgress = true
+        connectStartedAt = SystemClock.elapsedRealtime()
+        mgr.discoverPeers(ch, null)
+        val task = Runnable {
+            handshakeTimeoutRunnable = null
+            if (!userDisconnected) connectPeer(mgr, ch, name, address)
+        }
+        handshakeTimeoutRunnable = task // 复用握手定时器，取消连接时会一并清掉
+        mainHandler.postDelayed(task, RECONNECT_REFRESH_MS)
+    }
+
     private fun connectPeer(
         mgr: WifiP2pManager,
         ch: WifiP2pManager.Channel,
@@ -470,9 +485,8 @@ class P2pDirectManager(
         address: String,
         onFail: (() -> Unit)? = null
     ) {
-        // 必须是「临时组」：否则系统会拿手机里存的旧持久组凭据直接关联，跳过 PBC 握手，
-        // Windows 不认识这台手机就以 ASSOC-REJECT status 17 拒绝，电脑端连请求都收不到。
-        // 以前用反射改隐藏字段 netId，Android 15 起被 hiddenapi 拦截而静默失效；这里改用官方 Builder。
+        // 必须是「临时组」：默认的持久组会被系统存下来，下次跳过按键握手直接用旧凭据重连，
+        // 一旦 Windows 丢了配对记录就会一直被拒绝（status 17），而且应用无权删掉系统里的旧凭据。
         val cfg = try {
             WifiP2pConfig.Builder()
                 .setDeviceAddress(MacAddress.fromString(address))
@@ -513,6 +527,7 @@ class P2pDirectManager(
     ) {
         cancelHandshakeTimeout()
         connectingInProgress = true
+        connectStartedAt = SystemClock.elapsedRealtime()
         passphraseAttempt = viaPassphrase
         mgr.connect(ch, config, object : WifiP2pManager.ActionListener {
             override fun onSuccess() {
@@ -520,7 +535,8 @@ class P2pDirectManager(
                 val timeoutTask = Runnable {
                     connectingInProgress = false
                     if (findP2pIp().isEmpty() && !userDisconnected) {
-                        Log.d("P2pDirect", "Handshake timeout for $ssid ($currentTargetAddr), cancelling")
+                        handshakeFails += 1
+                        Log.d("P2pDirect", "Handshake timeout #$handshakeFails for $ssid ($currentTargetAddr), cancelling")
                         if (currentTargetAddr.isNotEmpty()) {
                             failedPeerAddrs.add(currentTargetAddr.lowercase())
                         }
@@ -537,12 +553,12 @@ class P2pDirectManager(
                     }
                 }
                 handshakeTimeoutRunnable = timeoutTask
-                // 密码加入要先扫描找到组再做 WPA2 握手和 DHCP，比 PBC 慢，多给一些时间
-                mainHandler.postDelayed(timeoutTask, if (viaPassphrase) 20_000L else 12_000L)
+                // 首次配对 + DHCP 实测可达 12 秒以上，太早取消会让电脑端白忙一场
+                mainHandler.postDelayed(timeoutTask, HANDSHAKE_TIMEOUT_MS)
 
                 // 延迟查询一次 IP，防止部分 ROM 广播延迟
                 Thread {
-                    for (i in 1..(if (viaPassphrase) 26 else 16)) {
+                    for (i in 1..26) {
                         Thread.sleep(700)
                         val ip = findP2pIp()
                         if (ip.isNotEmpty()) {
@@ -633,6 +649,7 @@ class P2pDirectManager(
             try {
                 sock = DatagramSocket(0, InetAddress.getByName(localP2pIp))
                 val target = InetAddress.getByName("192.168.137.1")
+                var missing = 0
                 while (keepaliveRunning) {
                     try {
                         sock.send(DatagramPacket(payload, payload.size, target, 37556))
@@ -641,6 +658,12 @@ class P2pDirectManager(
                     for (step in 1..KEEPALIVE_INTERVAL_SEC) {
                         if (!keepaliveRunning) break
                         Thread.sleep(1000)
+                    }
+                    // 系统的断开通知可能漏掉或被握手状态挡住，那样界面会一直停在「已通 · 等ADB」；以真实地址为准
+                    missing = if (findP2pIp() == localP2pIp) 0 else missing + 1
+                    if (missing >= 2 && keepaliveRunning) {
+                        mainHandler.post { onLinkLost(localP2pIp) }
+                        break
                     }
                 }
             } catch (_: Exception) {
@@ -654,6 +677,32 @@ class P2pDirectManager(
         t.isDaemon = true
         keepaliveThread = t
         t.start()
+    }
+
+    /** 回到界面时核对副卡是否真的还在：系统会冻结后台应用并扣下断开通知，界面可能停在旧状态。 */
+    fun verifyLink() {
+        if (keepaliveRunning && findP2pIp().isEmpty()) onLinkLost("p2p")
+    }
+
+    private fun onLinkLost(oldIp: String) {
+        if (userDisconnected || !keepaliveRunning) return
+        Log.d("P2pDirect", "Link lost without notice, $oldIp is gone")
+        stopKeepalive()
+        val ip = findP2pIp()
+        if (ip.isNotEmpty()) {
+            startKeepalive(ip)
+            onState(true, ip, "📡 P2P 副卡已直连 ($ip)，主网/5G 不断网")
+            return
+        }
+        if (handshakeTimeoutRunnable != null || reconnectScheduled) {
+            onState(false, "", "P2P 副卡断开，正在自动重连...")
+            return
+        }
+        connectingInProgress = false
+        pendingPeerConnect = false
+        wasConnected = true
+        reconnectAttempts = 0
+        scheduleAutoReconnect()
     }
 
     private fun stopKeepalive() {
@@ -743,6 +792,9 @@ class P2pDirectManager(
     }
 
     companion object {
+        private const val HANDSHAKE_TIMEOUT_MS = 20_000L
+        private const val RECONNECT_REFRESH_MS = 2_500L
+        private const val JOIN_FAIL_MIN_MS = 8_000L
         /** 电脑端默认热点名：电脑每次启动会把它换成 DIRECT-xx-DirectADB，所以不能拿它直接按名字加入。 */
         private const val DEFAULT_PC_SSID = "DIRECT-P2-DirectADB"
         /** 看到电脑热点时最多等 Wi-Fi 连它 8×5 秒，之后照常重连 P2P。 */

@@ -24,7 +24,10 @@ use windows::Devices::WiFiDirect::{
     WiFiDirectDevice,
 };
 use windows::Foundation::TypedEventHandler;
+use windows::Networking::Connectivity::NetworkInformation;
+use windows::Networking::NetworkOperators::{NetworkOperatorTetheringManager, TetheringOperationalState};
 use windows::Security::Credentials::PasswordCredential;
+use windows::Win32::System::Registry::{RegCloseKey, RegOpenKeyExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ};
 
 fn emit(event_type: &str, fields: &[(&str, String)]) {
     let mut parts = vec![format!(r#""type":"{}""#, escape_json(event_type))];
@@ -69,6 +72,10 @@ fn main() {
                 password = args[i + 1].clone();
                 i += 2;
             }
+            "--hotspot-state" => {
+                query(hotspot_state());
+                return;
+            }
             _ => i += 1,
         }
     }
@@ -99,16 +106,52 @@ fn mac_of(id: &str) -> Option<String> {
         .map(|w| String::from_utf8_lossy(w).replace('-', ":").to_ascii_lowercase())
 }
 
-/// 这台手机是否已在 Windows 登记过。登记过的可以直接接入，没登记过的需要先配对。
-fn is_registered(id: &str) -> windows::core::Result<bool> {
-    let Some(mac) = mac_of(id) else { return Ok(false) };
-    let known = DeviceInformation::FindAllAsyncAqsFilter(&WiFiDirectDevice::GetDeviceSelector()?)?.get()?;
-    for i in 0..known.Size()? {
-        if mac_of(&known.GetAt(i)?.Id()?.to_string()).as_deref() == Some(mac.as_str()) {
-            return Ok(true);
-        }
+/// 一次性查询：结果打到 stdout 后退出，失败以退出码 1 表示。
+fn query(result: windows::core::Result<()>) {
+    if let Err(e) = result {
+        emit("ERROR", &[("message", e.to_string())]);
+        std::process::exit(1);
     }
-    Ok(false)
+}
+
+/// Windows「移动热点」是否开启。注意：查询本身会唤起 icssvc 服务，调用方不要轮询。
+fn hotspot_state() -> windows::core::Result<()> {
+    let profile = NetworkInformation::GetInternetConnectionProfile()?;
+    let mgr = NetworkOperatorTetheringManager::CreateFromConnectionProfile(&profile)?;
+    let on = matches!(
+        mgr.TetheringOperationalState()?,
+        TetheringOperationalState::On | TetheringOperationalState::InTransition
+    );
+    let ssid = mgr
+        .GetCurrentAccessPointConfiguration()
+        .and_then(|c| c.Ssid())
+        .map(|s| s.to_string())
+        .unwrap_or_default();
+    emit(
+        "HOTSPOT",
+        &[
+            ("on", on.to_string()),
+            ("clients", mgr.ClientCount().unwrap_or(0).to_string()),
+            ("ssid", ssid),
+        ],
+    );
+    Ok(())
+}
+
+/// 这台手机是否已在 Windows 登记过：登记过的直接接入，没登记过的需要先配对。
+///
+/// 必须准确：对已登记的手机再发起配对会卡 30 秒，失败后 Windows 还会删掉原有记录，手机从此一直被拒绝。
+/// DeviceInformation 的 IsPaired 实测总是 false，FindAllAsync 枚举要 9 秒，所以直接看设备节点。
+fn is_registered(mac: &str) -> bool {
+    let path = HSTRING::from(format!(r"SYSTEM\CurrentControlSet\Enum\SWD\WIFIDIRECT\{mac}"));
+    let mut key = HKEY::default();
+    unsafe {
+        let ok = RegOpenKeyExW(HKEY_LOCAL_MACHINE, &path, 0, KEY_READ, &mut key).is_ok();
+        if ok {
+            let _ = RegCloseKey(key);
+        }
+        ok
+    }
 }
 
 /// 用按键方式（PBC，与手机端一致）配对，让 Windows 保存这台手机，之后它才能直接重连。
@@ -150,7 +193,6 @@ fn pair_device(info: &DeviceInformation) -> windows::core::Result<String> {
 struct PeerState {
     devices: HashMap<String, WiFiDirectDevice>,
     in_flight: HashSet<String>,
-    fail_cooldown: HashMap<String, Instant>,
 }
 
 impl PeerState {
@@ -158,7 +200,6 @@ impl PeerState {
         Self {
             devices: HashMap::new(),
             in_flight: HashSet::new(),
-            fail_cooldown: HashMap::new(),
         }
     }
 }
@@ -179,27 +220,26 @@ fn handle_request(req: WiFiDirectConnectionRequest, state: Arc<Mutex<PeerState>>
     let peer_key = mac_of(&id_str).unwrap_or_else(|| id_str.clone());
     let name = info.Name().map(|s| s.to_string()).unwrap_or_default();
 
-    // 去重与失败退避：防止同一台手机反复触发 30 秒 FromIdAsync 超时风暴把另一台已连手机踢断
+    // 同一台手机上一次请求还在处理时不并行处理第二次：防止 FromIdAsync 超时风暴把另一台已连手机踢断。
+    // 必须写日志，否则手机一直重试而电脑端什么都看不到。失败后不再设冷却期，手机下一次重试立即受理。
     {
         if let Ok(mut st) = state.lock() {
-            if st.in_flight.contains(&peer_key) {
+            if !st.in_flight.insert(peer_key.clone()) {
+                emit("PEER_BUSY", &[("name", name)]);
                 drop(req);
                 return;
             }
-            if let Some(until) = st.fail_cooldown.get(&peer_key) {
-                if Instant::now() < *until {
-                    drop(req);
-                    return;
-                }
-            }
-            st.in_flight.insert(peer_key.clone());
         }
     }
 
-    let registered = is_registered(&id_str).unwrap_or(false);
+    let registered = is_registered(&peer_key);
     emit(
         "PEER_REQUEST",
-        &[("name", name.clone()), ("registered", registered.to_string())],
+        &[
+            ("name", name.clone()),
+            ("id", peer_key.clone()),
+            ("registered", registered.to_string()),
+        ],
     );
 
     if !registered {
@@ -222,10 +262,9 @@ fn handle_request(req: WiFiDirectConnectionRequest, state: Arc<Mutex<PeerState>>
 
     match conn_result {
         Ok(dev) => {
-            emit("PEER_CONNECTED", &[("name", name)]);
+            emit("PEER_CONNECTED", &[("name", name), ("id", peer_key.clone())]);
             if let Ok(mut st) = state.lock() {
                 st.in_flight.remove(&peer_key);
-                st.fail_cooldown.remove(&peer_key);
                 // 清理已断开的旧句柄，避免重复句柄堆积
                 st.devices.retain(|k, d| {
                     k != &peer_key
@@ -240,8 +279,6 @@ fn handle_request(req: WiFiDirectConnectionRequest, state: Arc<Mutex<PeerState>>
             fail("connect", e);
             if let Ok(mut st) = state.lock() {
                 st.in_flight.remove(&peer_key);
-                st.fail_cooldown
-                    .insert(peer_key, Instant::now() + Duration::from_secs(20));
             }
         }
     }

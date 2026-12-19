@@ -32,21 +32,13 @@ def _ensure_admin_if_script() -> None:
 
 
 def _close_previous_gui_instances() -> None:
-    my_pid = os.getpid()
-    ps = (
-        f"$old = @(Get-CimInstance Win32_Process -Filter \"Name='pythonw.exe' OR Name='python.exe' OR Name='DirectADB.exe'\" | "
-        f"Where-Object {{ $_.ProcessId -ne {my_pid} -and ($_.Name -eq 'DirectADB.exe' -or $_.CommandLine -like '*run_gui.py*') }}); "
-        "foreach ($p in $old) { taskkill /PID $p.ProcessId | Out-Null }; "
-        "if ($old.Count -gt 0) { Start-Sleep -Milliseconds 2200 }; "
-        "foreach ($p in $old) { Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue }"
-    )
+    """请旧窗口正常关闭并等它真正退出：它要停副卡、清理网络，抢着启动会互相踩到。"""
     try:
-        subprocess.run(
-            ["powershell.exe", "-NoProfile", "-Command", ps],
-            capture_output=True,
-            timeout=6.0,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
+        from direct_adb.winnet import close_and_wait, find_app_windows
+
+        old = find_app_windows("无线ADB v", ("pythonw.exe", "python.exe", "directadb.exe"), os.getpid())
+        if old:
+            close_and_wait(old, timeout=20.0)
     except Exception:
         pass
 

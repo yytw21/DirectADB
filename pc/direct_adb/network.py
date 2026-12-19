@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import ipaddress
-import json
 import re
 import socket
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Iterable, List, Optional, Tuple
+
+from . import winnet
 
 VPN_KEYWORDS = (
     "vpn",
@@ -80,7 +81,14 @@ class AdapterInfo:
 @dataclass
 class NetworkSnapshot:
     adapters: List[AdapterInfo] = field(default_factory=list)
-    wlan_ssid: str = ""
+    _ssid: Optional[str] = None
+
+    @property
+    def wlan_ssid(self) -> str:
+        """当前 Wi-Fi 名；要调用 netsh，只在真正用到时才查。"""
+        if self._ssid is None:
+            self._ssid = get_current_wlan_ssid()
+        return self._ssid
 
     @property
     def active_wlan(self) -> Optional[AdapterInfo]:
@@ -99,32 +107,6 @@ class NetworkSnapshot:
     @property
     def active_vpns(self) -> List[AdapterInfo]:
         return [a for a in self.adapters if a.is_vpn and a.is_up]
-
-
-def _run_ps_json(ps_script: str, timeout: float = 15.0):
-    wrapped = (
-        "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); "
-        "$OutputEncoding = [System.Text.UTF8Encoding]::new($false); "
-        + ps_script
-    )
-    try:
-        proc = subprocess.run(
-            ["powershell.exe", "-NoProfile", "-Command", wrapped],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=timeout,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
-    except Exception:
-        return None
-    if proc.returncode != 0 or not proc.stdout.strip():
-        return None
-    try:
-        return json.loads(proc.stdout.strip())
-    except json.JSONDecodeError:
-        return None
 
 
 def get_current_wlan_ssid() -> str:
@@ -146,45 +128,27 @@ def get_current_wlan_ssid() -> str:
 
 
 def get_network_snapshot() -> NetworkSnapshot:
-    ps = r"""
-$adapters = Get-NetAdapter | ForEach-Object {
-    $idx = $_.ifIndex
-    $ipObj = Get-NetIPAddress -InterfaceIndex $idx -AddressFamily IPv4 -ErrorAction SilentlyContinue |
-        Where-Object { $_.IPAddress -notlike '169.254.*' } | Select-Object -First 1
-    $gwObj = Get-NetRoute -InterfaceIndex $idx -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue |
-        Sort-Object RouteMetric | Select-Object -First 1
-    [PSCustomObject]@{
-        name = $_.Name
-        description = $_.InterfaceDescription
-        if_index = [int]$idx
-        status = [string]$_.Status
-        link_speed = [string]$_.LinkSpeed
-        ipv4 = if ($ipObj) { [string]$ipObj.IPAddress } else { "" }
-        prefix_length = if ($ipObj) { [int]$ipObj.PrefixLength } else { 24 }
-        gateway = if ($gwObj) { [string]$gwObj.NextHop } else { "" }
-    }
-}
-@($adapters) | ConvertTo-Json -Depth 3 -Compress
-"""
-    raw = _run_ps_json(ps)
+    """当前网卡状态。走系统原生接口（毫秒级），可以放心放在轮询里。"""
     adapters: List[AdapterInfo] = []
-    if isinstance(raw, dict):
-        raw = [raw]
-    if isinstance(raw, list):
-        for item in raw:
-            adapters.append(
-                AdapterInfo(
-                    name=item.get("name", ""),
-                    description=item.get("description", ""),
-                    if_index=int(item.get("if_index", 0)),
-                    status=item.get("status", ""),
-                    link_speed=item.get("link_speed", ""),
-                    ipv4=item.get("ipv4", ""),
-                    prefix_length=int(item.get("prefix_length", 24)),
-                    gateway=item.get("gateway", ""),
-                )
+    try:
+        native = winnet.list_adapters()
+    except OSError:
+        native = []
+    for a in native:
+        ip, prefix = next(((i, p) for i, p in a.ipv4 if not i.startswith("169.254.")), ("", 24))
+        adapters.append(
+            AdapterInfo(
+                name=a.name,
+                description=a.description,
+                if_index=a.if_index,
+                status="Up" if a.up else "Disconnected",
+                link_speed=f"{a.speed_bps / 1_000_000:g} Mbps",
+                ipv4=ip if a.up else "",
+                prefix_length=prefix,
+                gateway=a.gateways[0] if a.gateways else "",
             )
-    return NetworkSnapshot(adapters=adapters, wlan_ssid=get_current_wlan_ssid())
+        )
+    return NetworkSnapshot(adapters=adapters)
 
 
 _ARP_SKIP_MACS = {"ff-ff-ff-ff-ff-ff", "00-00-00-00-00-00"}
@@ -217,7 +181,7 @@ def parse_arp_output(text: str, if_index: int) -> Optional[List[str]]:
 def get_arp_neighbors(if_index: int) -> List[str]:
     """获取指定网卡上的 IPv4 邻居地址。
 
-    优先用 `arp -a`（约 30ms），比每轮启动 PowerShell（1~2 秒）快得多；解析失败再回退。
+    用 `arp -a`（约 30ms）；邻居表是被动的，查不到时由调用方主动扫描兜底。
     """
     try:
         proc = subprocess.run(
@@ -227,23 +191,9 @@ def get_arp_neighbors(if_index: int) -> List[str]:
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         parsed = parse_arp_output(proc.stdout.decode("mbcs", errors="replace"), if_index)
-        if parsed is not None:
-            return parsed
+        return parsed or []
     except Exception:
-        pass
-    ps = (
-        f"Get-NetNeighbor -AddressFamily IPv4 -InterfaceIndex {if_index} -ErrorAction SilentlyContinue | "
-        "Where-Object { $_.State -in @('Reachable','Stale','Delay','Probe','Permanent') -and "
-        "$_.IPAddress -notlike '224.*' -and $_.IPAddress -notlike '239.*' -and "
-        "$_.IPAddress -notlike '255.*' -and $_.IPAddress -notlike '*.255' } | "
-        "Select-Object -ExpandProperty IPAddress | ConvertTo-Json -Compress"
-    )
-    raw = _run_ps_json(ps)
-    if isinstance(raw, str):
-        return [raw]
-    if isinstance(raw, list):
-        return [str(x) for x in raw if x]
-    return []
+        return []
 
 
 def sweep_subnet(
@@ -280,34 +230,17 @@ def get_mobile_hotspot_state() -> Optional[Tuple[bool, int, str]]:
 
     大多数网卡同时只能当 1 个 Wi-Fi Direct 组长（netsh 里的「P2P GO ports count: 1」），
     移动热点开着时，wfd-host 的 DIRECT-P2-DirectADB 组根本发不出去，手机副卡必然连不上。
-    这里必须用 Windows PowerShell 5.1（powershell.exe）才能直接调用 WinRT 类型。
+    查询会唤起系统的 icssvc 服务，所以先看服务状态，不要无条件轮询。
     """
-    script = (
-        "$p=[Windows.Networking.Connectivity.NetworkInformation,Windows.Networking.Connectivity,ContentType=WindowsRuntime]"
-        "::GetInternetConnectionProfile(); if (-not $p) { exit 2 }; "
-        "$m=[Windows.Networking.NetworkOperators.NetworkOperatorTetheringManager,Windows.Networking.NetworkOperators,ContentType=WindowsRuntime]"
-        "::CreateFromConnectionProfile($p); "
-        "[Console]::OutputEncoding=[System.Text.UTF8Encoding]::new($false); "
-        "'{0}|{1}|{2}' -f $m.TetheringOperationalState, $m.ClientCount, $m.GetCurrentAccessPointConfiguration().Ssid"
-    )
-    try:
-        proc = subprocess.run(
-            ["powershell.exe", "-NoProfile", "-Command", script],
-            capture_output=True,
-            timeout=8.0,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
-        return parse_hotspot_state(proc.stdout.decode("utf-8", errors="replace"))
-    except Exception:
-        return None
+    if not winnet.service_running("icssvc"):
+        return (False, 0, "")  # 热点服务没运行就不可能开着，也避免把它唤起
+    from .wifidirect import query_host
 
-
-def parse_hotspot_state(text: str) -> Optional[Tuple[bool, int, str]]:
-    line = text.strip().splitlines()[-1] if text.strip() else ""
-    parts = line.split("|", 2)
-    if len(parts) != 3 or not parts[1].strip().isdigit():
+    evt = query_host("--hotspot-state", timeout=8.0)
+    if not evt or evt.get("type") != "HOTSPOT":
         return None
-    return parts[0].strip().lower() in ("on", "intransition"), int(parts[1]), parts[2].strip()
+    clients = str(evt.get("clients", "0"))
+    return evt.get("on") == "true", int(clients) if clients.isdigit() else 0, str(evt.get("ssid", ""))
 
 
 def probe_tcp_port(ip: str, port: int, timeout: float = 0.45) -> bool:

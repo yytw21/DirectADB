@@ -187,6 +187,7 @@ class MainActivity : Activity(), ConnectionRuntime.UiBridge {
     override fun onResume() {
         super.onResume()
         runtime.attachUi(this)
+        runtime.p2pManager.verifyLink()
         CompanionHelper.ensureObservingPresence(this)
         refreshCompanionButtons()
         refreshStatus()

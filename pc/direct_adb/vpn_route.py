@@ -6,9 +6,11 @@ import atexit
 import ctypes
 import ipaddress
 import json
-import subprocess
+import time
 from pathlib import Path
 from typing import Dict, Optional, Tuple
+
+from . import winnet
 
 STATE_FILE = Path.home() / ".direct_adb_routes.json"
 
@@ -20,98 +22,98 @@ def is_admin() -> bool:
         return False
 
 
+def _hotspot_on() -> bool:
+    from .network import get_mobile_hotspot_state
+
+    state = get_mobile_hotspot_state()
+    return state is None or state[0]  # 查不出来时按开着处理，宁可不动用户的网络
+
+
+def _is_virtual_wfd(a: "winnet.NativeAdapter") -> bool:
+    return "wi-fi direct virtual adapter" in a.description.lower()
+
+
+def _disable_leftover_forwarding(include_wfd: bool) -> int:
+    """关掉网络共享在物理网卡上残留的 IP 转发（残留会吞掉代理 TUN 的流量）。"""
+    fixed = 0
+    for a in winnet.list_adapters():
+        if a.if_type not in (6, 71):
+            continue
+        if _is_virtual_wfd(a):
+            if not include_wfd:
+                continue
+        elif any(k in a.description.lower() for k in ("virtual", "vmware", "hyper-v", "tap", "tun", "bluetooth")):
+            continue
+        if winnet.ipv4_forwarding(a.if_index) and winnet.run_tool(
+            ["netsh", "interface", "ipv4", "set", "interface", str(a.if_index), "forwarding=disabled"]
+        ):
+            fixed += 1
+    return fixed
+
+
 def deprioritize_wifidirect_adapters(metric: int = 500) -> Tuple[bool, str]:
     """保护代理软件（FlClash / Clash / Mihomo / sing-box）TUN 虚拟网卡与 DirectADB 共存：
 
-    1. 调高所有 Microsoft Wi-Fi Direct 虚拟网卡的接口跃点数（默认 500），防止代理自动选网卡误选副卡；
-    2. 当 Windows「移动热点 (icssvc)」未开启时，关闭物理上网网卡（如 WLAN / 以太网）上被 ICS 副作用
-       打开的 IP Forwarding，彻底避免 ICS NAT 驱动吞掉代理 TUN 的出站流量导致全网超时。
-       （DirectADB 手机走独立 5G/Wi-Fi 上网，仅在 192.168.137.0/24 子网内直连电脑，不需要物理网卡 IP 转发。）
+    1. 调高 Wi-Fi Direct 虚拟网卡的接口跃点数（默认 500），防止代理自动选网卡误选副卡；
+    2. 移动热点没开时，关掉物理网卡上被网络共享副作用打开的 IP 转发，避免它吞掉代理的出站流量。
+       （手机走自己的 5G/Wi-Fi 上网，只在 192.168.137.0/24 内直连电脑，不需要转发。）
     """
     metric = max(200, min(int(metric), 9999))
     if not is_admin():
         return False, "当前非管理员权限，跳过自动保护代理 TUN 兼容性。"
-    ps = (
-        "$wfd = Get-NetAdapter -IncludeHidden -ErrorAction SilentlyContinue | "
-        "Where-Object { $_.InterfaceDescription -like '*Wi-Fi Direct Virtual Adapter*' }; "
-        "$changed = 0; "
-        "foreach ($a in $wfd) { "
-        "  $cur = Get-NetIPInterface -InterfaceIndex $a.ifIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue; "
-        f"  if ($cur -and ($cur.AutomaticMetric -eq 'Enabled' -or $cur.InterfaceMetric -lt {metric})) {{ "
-        f"    Set-NetIPInterface -InterfaceIndex $a.ifIndex -AddressFamily IPv4 -InterfaceMetric {metric} -ErrorAction SilentlyContinue; "
-        f"    Set-NetIPInterface -InterfaceIndex $a.ifIndex -AddressFamily IPv6 -InterfaceMetric {metric} -ErrorAction SilentlyContinue; "
-        "    $changed++; "
-        "  } "
-        "} "
-        "$ics = Get-Service icssvc -ErrorAction SilentlyContinue; "
-        "$fwdFixed = 0; "
-        "if (-not $ics -or $ics.Status -ne 'Running') { "
-        "  $phys = Get-NetAdapter -Physical -ErrorAction SilentlyContinue; "
-        "  foreach ($p in $phys) { "
-        "    $ipif = Get-NetIPInterface -InterfaceIndex $p.ifIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue; "
-        "    if ($ipif -and $ipif.Forwarding -eq 'Enabled') { "
-        "      Set-NetIPInterface -InterfaceIndex $p.ifIndex -AddressFamily IPv4 -Forwarding Disabled -ErrorAction SilentlyContinue; "
-        "      $fwdFixed++; "
-        "    } "
-        "  } "
-        "} "
-        "Write-Output \"$changed|$fwdFixed\""
-    )
     try:
-        proc = subprocess.run(
-            ["powershell.exe", "-NoProfile", "-Command", ps],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=8.0,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
-        if proc.returncode == 0:
-            raw = proc.stdout.strip()
-            return True, f"已应用代理 TUN 兼容保护（跃点/转发修复={raw or '0|0'}）。"
-        return False, proc.stderr.strip() or "应用代理 TUN 兼容保护失败。"
-    except Exception as exc:
+        changed = 0
+        for a in winnet.list_adapters():
+            if _is_virtual_wfd(a) and a.metric < metric:
+                idx = str(a.if_index)
+                if winnet.run_tool(["netsh", "interface", "ipv4", "set", "interface", idx, f"metric={metric}"]):
+                    changed += 1
+                winnet.run_tool(["netsh", "interface", "ipv6", "set", "interface", idx, f"metric={metric}"])
+        fixed = 0 if _hotspot_on() else _disable_leftover_forwarding(include_wfd=False)
+        return True, f"已应用代理 TUN 兼容保护（跃点/转发修复={changed}|{fixed}）。"
+    except OSError as exc:
         return False, str(exc)
 
 
-def cleanup_leftover_ics() -> Tuple[bool, str]:
-    """停止 Wi-Fi Direct 并发通道后，若系统「移动热点 (icssvc)」未开启，自动清理残留的 ICS 转发状态，
-    防止退出 DirectADB 后残留的 SharedAccess / WLAN Forwarding 影响代理软件 TUN 虚拟网卡。
+def release_stuck_group() -> bool:
+    """清掉上次异常退出后残留在系统里的直连组。
+
+    副卡进程被强行结束时，Windows 会继续保留那个组（手机甚至还能连上去），而多数网卡只能同时有 1 个组，
+    新进程就会一直启动失败（Aborted）。停用这块虚拟网卡即可释放，系统会自动重建它，不影响主 Wi-Fi。
     """
     if not is_admin():
-        return False, "当前非管理员权限，跳过 ICS 残留清理。"
-    ps = (
-        "$ics = Get-Service icssvc -ErrorAction SilentlyContinue; "
-        "if ($ics -and $ics.Status -eq 'Running') { Write-Output 'hotspot_active'; exit 0 } "
-        "$sa = Get-Service SharedAccess -ErrorAction SilentlyContinue; "
-        "if ($sa -and $sa.Status -eq 'Running') { "
-        "  Stop-Service SharedAccess -Force -ErrorAction SilentlyContinue; "
-        "} "
-        "$targets = Get-NetAdapter -IncludeHidden -ErrorAction SilentlyContinue | "
-        "Where-Object { $_.PhysicalMediaType -ne 'Unspecified' -or $_.InterfaceDescription -like '*Wi-Fi Direct Virtual Adapter*' }; "
-        "foreach ($t in $targets) { "
-        "  $ipif = Get-NetIPInterface -InterfaceIndex $t.ifIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue; "
-        "  if ($ipif -and $ipif.Forwarding -eq 'Enabled') { "
-        "    Set-NetIPInterface -InterfaceIndex $t.ifIndex -AddressFamily IPv4 -Forwarding Disabled -ErrorAction SilentlyContinue; "
-        "  } "
-        "} "
-        "Write-Output 'cleaned'"
-    )
+        return False
     try:
-        proc = subprocess.run(
-            ["powershell.exe", "-NoProfile", "-Command", ps],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=10.0,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
-        if proc.returncode == 0:
-            return True, proc.stdout.strip() or "cleaned"
-        return False, proc.stderr.strip() or "清理 ICS 残留失败。"
-    except Exception as exc:
+        stuck = [
+            a for a in winnet.list_adapters()
+            if _is_virtual_wfd(a) and a.up and any(ip == "192.168.137.1" for ip, _ in a.ipv4)
+        ]
+        if not stuck or _hotspot_on():
+            return False
+        for a in stuck:
+            winnet.run_tool(["netsh", "interface", "set", "interface", f"name={a.name}", "admin=disabled"])
+        time.sleep(1.0)
+        left = {a.name for a in winnet.list_adapters()}
+        for a in stuck:
+            if a.name in left:  # 通常停用后会自动消失并重建；还在的话必须重新启用
+                winnet.run_tool(["netsh", "interface", "set", "interface", f"name={a.name}", "admin=enabled"])
+        return True
+    except OSError:
+        return False
+
+
+def cleanup_leftover_ics() -> Tuple[bool, str]:
+    """停止副卡后清理残留的网络共享状态，避免影响代理软件；移动热点开着时不动。"""
+    if not is_admin():
+        return False, "当前非管理员权限，跳过 ICS 残留清理。"
+    try:
+        if _hotspot_on():
+            return True, "hotspot_active"
+        if winnet.service_running("SharedAccess"):
+            winnet.run_tool(["sc", "stop", "SharedAccess"])
+        _disable_leftover_forwarding(include_wfd=True)
+        return True, "cleaned"
+    except OSError as exc:
         return False, str(exc)
 
 
@@ -184,56 +186,22 @@ class VpnRouteManager:
         # 先尝试清理可能存在的旧 /32 路由
         self.remove_route(target_ip)
 
-        # 使用 PowerShell New-NetRoute 添加 ActiveStore 临时路由（重启自动失效，最干净）
-        ps = (
-            f"New-NetRoute -DestinationPrefix '{target_ip}/32' "
-            f"-InterfaceIndex {if_index} -NextHop '0.0.0.0' "
-            f"-RouteMetric 1 -PolicyStore ActiveStore -ErrorAction Stop | Out-Null"
-        )
-        proc = subprocess.run(
-            ["powershell.exe", "-NoProfile", "-Command", ps],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
-        if proc.returncode == 0:
+        # store=active：临时路由，重启自动失效
+        if winnet.run_tool(
+            ["netsh", "interface", "ipv4", "add", "route", f"{target_ip}/32", str(if_index), "0.0.0.0",
+             "metric=1", "store=active"]
+        ):
             self._managed_routes[target_ip] = if_index
             self._save_state()
             return True, f"已添加 /32 防 VPN 直连路由: {target_ip}/32 -> 接口 #{if_index} (metric=1)"
-
-        # 回退使用传统 route.exe
-        fb = subprocess.run(
-            ["route", "add", target_ip, "mask", "255.255.255.255", "0.0.0.0", "metric", "1", "if", str(if_index)],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
-        if fb.returncode == 0:
-            self._managed_routes[target_ip] = if_index
-            self._save_state()
-            return True, f"已通过 route.exe 添加 /32 直连路由: {target_ip}/32 -> 接口 #{if_index}"
-
-        err = proc.stderr.strip() or fb.stderr.strip() or fb.stdout.strip()
-        return False, f"添加 /32 路由失败: {err}"
+        return False, "添加 /32 路由失败。"
 
     def remove_route(self, target_ip: str) -> bool:
         ip = normalize_ipv4(target_ip)
         if not ip or not is_admin():
             return False
         target_ip = ip
-        ps = (
-            f"Remove-NetRoute -DestinationPrefix '{target_ip}/32' "
-            "-Confirm:$false -ErrorAction SilentlyContinue"
-        )
-        subprocess.run(
-            ["powershell.exe", "-NoProfile", "-Command", ps],
-            capture_output=True,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
+        winnet.run_tool(["route", "delete", target_ip, "mask", "255.255.255.255"])
         if target_ip in self._managed_routes:
             self._managed_routes.pop(target_ip, None)
             self._save_state()

@@ -2,7 +2,7 @@
 ; Bundles DirectADB.exe + wfd-host.exe + gnirehtet + adb.exe + scrcpy.exe (Zero external dependencies)
 
 #define MyAppName "DirectADB"
-#define MyAppVersion "0.4.7"
+#define MyAppVersion "0.4.8"
 #define MyAppPublisher "yytw21"
 #define MyAppURL "https://github.com/yytw21/DirectADB"
 #define MyAppExeName "DirectADB.exe"
