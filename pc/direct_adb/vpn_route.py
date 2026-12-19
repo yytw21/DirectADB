@@ -21,16 +21,16 @@ def is_admin() -> bool:
 
 
 def deprioritize_wifidirect_adapters(metric: int = 500) -> Tuple[bool, str]:
-    """调高所有 Microsoft Wi-Fi Direct 虚拟网卡的接口跃点数（默认 500）。
+    """保护代理软件（FlClash / Clash / Mihomo / sing-box）TUN 虚拟网卡与 DirectADB 共存：
 
-    Windows 默认给 Wi-Fi Direct 虚拟网卡分配比 WLAN 更低的自动跃点（如 25 < 35），
-    会导致 Clash / FlClash / Mihomo / sing-box 的 TUN 自动选网卡（auto-detect-interface）
-    误选该虚拟网卡作为出站口而整机断网。调高跃点仅降低其默认出站优先级，
-    不影响 192.168.137.0/24 手机直连路由，且写入注册表后长期生效。
+    1. 调高所有 Microsoft Wi-Fi Direct 虚拟网卡的接口跃点数（默认 500），防止代理自动选网卡误选副卡；
+    2. 当 Windows「移动热点 (icssvc)」未开启时，关闭物理上网网卡（如 WLAN / 以太网）上被 ICS 副作用
+       打开的 IP Forwarding，彻底避免 ICS NAT 驱动吞掉代理 TUN 的出站流量导致全网超时。
+       （DirectADB 手机走独立 5G/Wi-Fi 上网，仅在 192.168.137.0/24 子网内直连电脑，不需要物理网卡 IP 转发。）
     """
     metric = max(200, min(int(metric), 9999))
     if not is_admin():
-        return False, "当前非管理员权限，跳过自动调高 Wi-Fi Direct 虚拟网卡跃点。"
+        return False, "当前非管理员权限，跳过自动保护代理 TUN 兼容性。"
     ps = (
         "$wfd = Get-NetAdapter -IncludeHidden -ErrorAction SilentlyContinue | "
         "Where-Object { $_.InterfaceDescription -like '*Wi-Fi Direct Virtual Adapter*' }; "
@@ -43,7 +43,19 @@ def deprioritize_wifidirect_adapters(metric: int = 500) -> Tuple[bool, str]:
         "    $changed++; "
         "  } "
         "} "
-        "Write-Output $changed"
+        "$ics = Get-Service icssvc -ErrorAction SilentlyContinue; "
+        "$fwdFixed = 0; "
+        "if (-not $ics -or $ics.Status -ne 'Running') { "
+        "  $phys = Get-NetAdapter -Physical -ErrorAction SilentlyContinue; "
+        "  foreach ($p in $phys) { "
+        "    $ipif = Get-NetIPInterface -InterfaceIndex $p.ifIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue; "
+        "    if ($ipif -and $ipif.Forwarding -eq 'Enabled') { "
+        "      Set-NetIPInterface -InterfaceIndex $p.ifIndex -AddressFamily IPv4 -Forwarding Disabled -ErrorAction SilentlyContinue; "
+        "      $fwdFixed++; "
+        "    } "
+        "  } "
+        "} "
+        "Write-Output \"$changed|$fwdFixed\""
     )
     try:
         proc = subprocess.run(
@@ -56,9 +68,49 @@ def deprioritize_wifidirect_adapters(metric: int = 500) -> Tuple[bool, str]:
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         if proc.returncode == 0:
-            n = proc.stdout.strip()
-            return True, f"已将 Wi-Fi Direct 虚拟网卡跃点设为 {metric}（更新 {n or '0'} 个接口），避免与代理 TUN 自动选网卡冲突。"
-        return False, proc.stderr.strip() or "调整 Wi-Fi Direct 虚拟网卡跃点失败。"
+            raw = proc.stdout.strip()
+            return True, f"已应用代理 TUN 兼容保护（跃点/转发修复={raw or '0|0'}）。"
+        return False, proc.stderr.strip() or "应用代理 TUN 兼容保护失败。"
+    except Exception as exc:
+        return False, str(exc)
+
+
+def cleanup_leftover_ics() -> Tuple[bool, str]:
+    """停止 Wi-Fi Direct 并发通道后，若系统「移动热点 (icssvc)」未开启，自动清理残留的 ICS 转发状态，
+    防止退出 DirectADB 后残留的 SharedAccess / WLAN Forwarding 影响代理软件 TUN 虚拟网卡。
+    """
+    if not is_admin():
+        return False, "当前非管理员权限，跳过 ICS 残留清理。"
+    ps = (
+        "$ics = Get-Service icssvc -ErrorAction SilentlyContinue; "
+        "if ($ics -and $ics.Status -eq 'Running') { Write-Output 'hotspot_active'; exit 0 } "
+        "$sa = Get-Service SharedAccess -ErrorAction SilentlyContinue; "
+        "if ($sa -and $sa.Status -eq 'Running') { "
+        "  Stop-Service SharedAccess -Force -ErrorAction SilentlyContinue; "
+        "} "
+        "$targets = Get-NetAdapter -IncludeHidden -ErrorAction SilentlyContinue | "
+        "Where-Object { $_.PhysicalMediaType -ne 'Unspecified' -or $_.InterfaceDescription -like '*Wi-Fi Direct Virtual Adapter*' }; "
+        "foreach ($t in $targets) { "
+        "  $ipif = Get-NetIPInterface -InterfaceIndex $t.ifIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue; "
+        "  if ($ipif -and $ipif.Forwarding -eq 'Enabled') { "
+        "    Set-NetIPInterface -InterfaceIndex $t.ifIndex -AddressFamily IPv4 -Forwarding Disabled -ErrorAction SilentlyContinue; "
+        "  } "
+        "} "
+        "Write-Output 'cleaned'"
+    )
+    try:
+        proc = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-Command", ps],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=10.0,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        if proc.returncode == 0:
+            return True, proc.stdout.strip() or "cleaned"
+        return False, proc.stderr.strip() or "清理 ICS 残留失败。"
     except Exception as exc:
         return False, str(exc)
 

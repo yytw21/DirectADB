@@ -34,7 +34,7 @@ from .trust import CANCEL, TrustGate
 from .trust_dialog import ConfirmPhoneDialog, TrustListDialog
 from .updater import GITHUB_RELEASES_PAGE, fetch_latest_release, is_newer_version
 from .usb_watcher import UsbAutoActivator
-from .vpn_route import VpnRouteManager, deprioritize_wifidirect_adapters, is_admin
+from .vpn_route import VpnRouteManager, cleanup_leftover_ics, deprioritize_wifidirect_adapters, is_admin
 from .wifidirect import WiFiDirectHost, find_wfd_host_exe
 
 HISTORY_FILE = Path.home() / ".direct_adb_history.json"
@@ -876,6 +876,7 @@ class DirectAdbApp(tk.Tk):
                     last_wfd_heal = now
                     try:
                         info = self.wfd_host.start()
+                        deprioritize_wifidirect_adapters()
                         self.after(
                             0,
                             lambda inf=info: self.var_wfd_info.set(
@@ -1046,6 +1047,7 @@ class DirectAdbApp(tk.Tk):
             if self._worker_stop.is_set():
                 return False
             info = self.wfd_host.start()
+            deprioritize_wifidirect_adapters()
         except Exception as exc:
             self._set_hint(f"⚠️ 重建副卡通道失败: {exc}（请点停止后重新一键启动）")
             return False
@@ -1070,6 +1072,7 @@ class DirectAdbApp(tk.Tk):
         elif etype == "PEER_CONNECTED":
             self._wfd_last_connected = time.time()
             self._set_hint(f"✅ {name} 副卡已接入，正在连接 ADB...")
+            threading.Thread(target=deprioritize_wifidirect_adapters, daemon=True).start()
             self._probe_wfd_peers_soon()
         elif etype == "PEER_FAILED":
             self._set_hint(f"⚠️ 副卡连接失败（{evt.get('step')}）: {evt.get('message')}")
@@ -1083,6 +1086,7 @@ class DirectAdbApp(tk.Tk):
         if self.wfd_host:
             self.wfd_host.stop()
             self.wfd_host = None
+            cleanup_leftover_ics()
         self.route_mgr.cleanup_all()
         for dlg in self._confirm_dialogs:
             if dlg.winfo_exists():
