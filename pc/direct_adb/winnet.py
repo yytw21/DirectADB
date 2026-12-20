@@ -97,6 +97,7 @@ class NativeAdapter:
     up: bool
     speed_bps: int
     metric: int
+    guid: str = ""
     ipv4: List[tuple[str, int]] = field(default_factory=list)  # (地址, 前缀长度)
     gateways: List[str] = field(default_factory=list)
 
@@ -134,6 +135,7 @@ def list_adapters() -> List[NativeAdapter]:
                 up=a.OperStatus == 1,
                 speed_bps=0 if a.TransmitLinkSpeed >= 2**63 else a.TransmitLinkSpeed,
                 metric=a.Ipv4Metric,
+                guid=(a.AdapterName or b"").decode("ascii", errors="ignore"),
             )
             u = a.FirstUnicastAddress
             while u:
@@ -242,6 +244,41 @@ def run_tool(args: List[str], timeout: float = 6.0) -> bool:
         return subprocess.run(args, capture_output=True, timeout=timeout, creationflags=_NO_WINDOW).returncode == 0
     except (OSError, subprocess.SubprocessError):
         return False
+
+
+# ---- Wi-Fi Direct 虚拟网卡设备 ---------------------------------------------
+
+_WFD_ENUM = r"{5D624F94-8850-40C3-A3FA-A4FD2080BAF3}\VWIFIMP_WFD"
+
+
+@dataclass
+class WfdDevice:
+    instance_id: str
+    guid: str
+    disabled: bool
+
+
+def wfd_devices() -> List[WfdDevice]:
+    """系统里的 Wi-Fi Direct 虚拟网卡设备，包括已被禁用的（禁用后 list_adapters 看不到）。"""
+    import winreg
+
+    out: List[WfdDevice] = []
+    hklm = winreg.HKEY_LOCAL_MACHINE
+    try:
+        with winreg.OpenKey(hklm, "SYSTEM\\CurrentControlSet\\Enum\\" + _WFD_ENUM) as root:
+            for name in [winreg.EnumKey(root, i) for i in range(winreg.QueryInfoKey(root)[0])]:
+                try:
+                    with winreg.OpenKey(root, name) as key:
+                        flags = winreg.QueryValueEx(key, "ConfigFlags")[0]
+                        driver = winreg.QueryValueEx(key, "Driver")[0]
+                    with winreg.OpenKey(hklm, "SYSTEM\\CurrentControlSet\\Control\\Class\\" + driver) as key:
+                        guid = winreg.QueryValueEx(key, "NetCfgInstanceId")[0]
+                except OSError:
+                    continue
+                out.append(WfdDevice(f"{_WFD_ENUM}\\{name}", str(guid), bool(flags & 1)))
+    except OSError:
+        pass
+    return out
 
 
 # ---- 结束旧实例 ----------------------------------------------------------

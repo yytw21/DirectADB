@@ -63,7 +63,8 @@ def session_ssid(requested: str) -> str:
     """
     if requested != DEFAULT_WFD_SSID:
         return requested
-    return "DIRECT-" + "".join(secrets.choice(_SSID_TAG_CHARS) for _ in range(2)) + "-DirectADB"
+    # 手机会存下最近约 30 个组名，只随机 2 位时每次启动约 3% 会撞上旧名而被一直拒绝，所以用 8 位
+    return "DIRECT-" + "".join(secrets.choice(_SSID_TAG_CHARS) for _ in range(8)) + "-DirectADB"
 
 
 @dataclass

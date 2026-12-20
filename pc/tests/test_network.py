@@ -75,7 +75,31 @@ def test_session_ssid_rotates_only_default():
     from direct_adb import DEFAULT_WFD_SSID
     from direct_adb.wifidirect import session_ssid
 
-    names = {session_ssid(DEFAULT_WFD_SSID) for _ in range(40)}
-    assert len(names) > 20
-    assert all(len(n) == len(DEFAULT_WFD_SSID) and n.startswith("DIRECT-") for n in names)
+    names = {session_ssid(DEFAULT_WFD_SSID) for _ in range(2000)}
+    assert len(names) == 2000  # 撞上手机存过的旧名会一直被拒绝
+    assert all(len(n) <= 32 and n.startswith("DIRECT-") and n.endswith("-DirectADB") for n in names)
     assert session_ssid("DIRECT-ZZ-MyLab") == "DIRECT-ZZ-MyLab"
+
+
+def test_stuck_group_adapter_is_disabled_then_enabled_again(monkeypatch):
+    from direct_adb import vpn_route, winnet
+
+    devices = [winnet.WfdDevice("WFD\\1", "{AAA}", False), winnet.WfdDevice("WFD\\2", "{BBB}", False)]
+
+    def fake_run(args, timeout=6.0):
+        for d in devices:
+            if d.instance_id == args[2]:
+                d.disabled = args[1] == "/disable-device"
+        return True
+
+    stuck = winnet.NativeAdapter(3, "x", "Microsoft Wi-Fi Direct Virtual Adapter", 71, True, 0, 25, "{aaa}",
+                                 [("192.168.137.1", 24)])
+    monkeypatch.setattr(vpn_route, "is_admin", lambda: True)
+    monkeypatch.setattr(vpn_route, "_hotspot_on", lambda: False)
+    monkeypatch.setattr(winnet, "wfd_devices", lambda: devices)
+    monkeypatch.setattr(winnet, "list_adapters", lambda: [stuck])
+    monkeypatch.setattr(winnet, "run_tool", fake_run)
+    assert vpn_route.release_stuck_group()
+    assert [d.disabled for d in devices] == [True, False]  # 只动占用的那块
+    assert vpn_route.enable_wfd_adapters() == 1
+    assert not any(d.disabled for d in devices)

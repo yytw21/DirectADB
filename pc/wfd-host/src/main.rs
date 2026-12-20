@@ -290,12 +290,21 @@ fn run_host(ssid: &str, password: &str) -> Result<(), String> {
     let listener = WiFiDirectConnectionListener::new().map_err(|e| e.to_string())?;
     let peer_state: Arc<Mutex<PeerState>> = Arc::new(Mutex::new(PeerState::new()));
     let peer_state_cb = Arc::clone(&peer_state);
+    let ready = Arc::new(AtomicBool::new(false));
+    let ready_cb = Arc::clone(&ready);
 
     let handler = TypedEventHandler::<WiFiDirectConnectionListener, WiFiDirectConnectionRequestedEventArgs>::new(
         move |_sender, args| {
             if let Some(args) = args.as_ref() {
                 match args.GetConnectionRequest() {
                     Ok(req) => {
+                        // 组还没建好时不能接受：Windows 会为这台手机另建一个组占住网卡，我们的组就会 Aborted。
+                        // 直接拒绝，手机会自动重试。
+                        if !ready_cb.load(Ordering::SeqCst) {
+                            emit("PEER_EARLY", &[]);
+                            drop(req);
+                            return Ok(());
+                        }
                         // 配对可能要几秒，放到独立线程，避免挡住其他手机的请求
                         let st = Arc::clone(&peer_state_cb);
                         thread::spawn(move || handle_request(req, st));
@@ -342,6 +351,8 @@ fn run_host(ssid: &str, password: &str) -> Result<(), String> {
             status_name(last_status)
         ));
     }
+
+    ready.store(true, Ordering::SeqCst);
 
     let actual_ssid = legacy
         .Ssid()

@@ -19,7 +19,7 @@
   2. **专治疑难网络环境**：内置全局 VPN `/32` 静态路由保护、Android 11+ 免 USB 无线配对、USB 插入自动激活 `tcpip 5555`，以及一键 `scrcpy` 投屏。
   3. **双端确认，陌生设备连不上**：首次连接时手机和电脑都会弹窗显示对方信息，**两边都点「允许」才会建立 ADB 连接**；不认识的设备可取消或拉黑。允许过的设备会记住，之后自动连接。
 
-| 对比维度 | 传统无线 ADB / AS 无线调试 | 电脑普通热点直连 | **DirectADB (v0.4.8)** |
+| 对比维度 | 传统无线 ADB / AS 无线调试 | 电脑普通热点直连 | **DirectADB (v0.4.9)** |
 | :--- | :---: | :---: | :---: |
 | 电脑插网线 / AP 隔离可用 | ❌ | ✅ | ✅ |
 | 手机主 Wi-Fi 不断网 | ✅ | ❌（被顶掉） | ✅（走 `p2p0` 副卡） |
@@ -62,7 +62,7 @@
 ## 快速开始
 
 ### 1. 直接下载安装包（推荐 · 纯净电脑零依赖开箱即用）
-- **PC 端**：前往 [GitHub Releases](https://github.com/yytw21/DirectADB/releases) 下载 **`DirectADB-Setup-v0.4.8-x64.exe`**，双击一路「下一步 → 安装」即可。
+- **PC 端**：前往 [GitHub Releases](https://github.com/yytw21/DirectADB/releases) 下载 **`DirectADB-Setup-v0.4.9-x64.exe`**，双击一路「下一步 → 安装」即可。
   - 已完整内置 **Python 运行环境、`wfd-host.exe`、`adb.exe` 及 `scrcpy.exe`（含全部依赖 DLL）**，即使电脑从未装过 Python、Android SDK 或 scrcpy 也能直接连接与一键投屏！
 - **手机端**：下载安装 Release 中的 **`DirectADB-v0.4.8.apk`**（Android 10+，已在 OPPO ColorOS、小米 HyperOS 实测通过）。
 

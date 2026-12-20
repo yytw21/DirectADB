@@ -6,7 +6,6 @@ import atexit
 import ctypes
 import ipaddress
 import json
-import time
 from pathlib import Path
 from typing import Dict, Optional, Tuple
 
@@ -75,31 +74,41 @@ def deprioritize_wifidirect_adapters(metric: int = 500) -> Tuple[bool, str]:
         return False, str(exc)
 
 
-def release_stuck_group() -> bool:
-    """清掉上次异常退出后残留在系统里的直连组。
+def enable_wfd_adapters() -> int:
+    """重新启用被禁用的 Wi-Fi Direct 虚拟网卡，返回处理的数量。
 
-    副卡进程被强行结束时，Windows 会继续保留那个组（手机甚至还能连上去），而多数网卡只能同时有 1 个组，
-    新进程就会一直启动失败（Aborted）。停用这块虚拟网卡即可释放，系统会自动重建它，不影响主 Wi-Fi。
+    v0.4.8 清理残留组时会把网卡停用而没有恢复，停用几块之后 Windows 无网卡可用，副卡就再也启动不了。
     """
     if not is_admin():
+        return 0
+    broken = [d for d in winnet.wfd_devices() if d.disabled]
+    for d in broken:
+        winnet.run_tool(["pnputil", "/enable-device", d.instance_id], timeout=15.0)
+    return len(broken)
+
+
+def release_stuck_group() -> bool:
+    """停用被残留直连组占住的虚拟网卡，让组释放；返回是否做了处理。
+
+    副卡进程被强行结束时，Windows 会继续保留那个组（手机甚至还能连上去），而多数网卡只能同时有 1 个组，
+    新进程就会一直启动失败（Aborted）。停用后立即启动副卡，Windows 会改用另一块虚拟网卡；
+    调用方必须在启动之后调用 enable_wfd_adapters() 把它启用回来。
+    不能用「重启设备」代替：在同一块网卡上马上重建组会让部分驱动卡死 30 秒，连主 Wi-Fi 一起断开。
+    """
+    if not is_admin() or _hotspot_on():
         return False
     try:
-        stuck = [
-            a for a in winnet.list_adapters()
+        stuck = {
+            a.guid.lower() for a in winnet.list_adapters()
             if _is_virtual_wfd(a) and a.up and any(ip == "192.168.137.1" for ip, _ in a.ipv4)
-        ]
-        if not stuck or _hotspot_on():
-            return False
-        for a in stuck:
-            winnet.run_tool(["netsh", "interface", "set", "interface", f"name={a.name}", "admin=disabled"])
-        time.sleep(1.0)
-        left = {a.name for a in winnet.list_adapters()}
-        for a in stuck:
-            if a.name in left:  # 通常停用后会自动消失并重建；还在的话必须重新启用
-                winnet.run_tool(["netsh", "interface", "set", "interface", f"name={a.name}", "admin=enabled"])
-        return True
+        }
     except OSError:
         return False
+    done = False
+    for d in winnet.wfd_devices():
+        if d.guid.lower() in stuck:
+            done = winnet.run_tool(["pnputil", "/disable-device", d.instance_id], timeout=15.0) or done
+    return done
 
 
 def cleanup_leftover_ics() -> Tuple[bool, str]:

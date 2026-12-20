@@ -34,7 +34,7 @@ from .trust import CANCEL, TrustGate
 from .trust_dialog import ConfirmPhoneDialog, TrustListDialog
 from .updater import GITHUB_RELEASES_PAGE, fetch_latest_release, is_newer_version
 from .usb_watcher import UsbAutoActivator
-from .vpn_route import VpnRouteManager, cleanup_leftover_ics, deprioritize_wifidirect_adapters, is_admin, release_stuck_group
+from .vpn_route import VpnRouteManager, cleanup_leftover_ics, deprioritize_wifidirect_adapters, enable_wfd_adapters, is_admin, release_stuck_group
 from . import winnet
 from .wifidirect import WiFiDirectHost, find_wfd_host_exe
 
@@ -913,6 +913,9 @@ class DirectAdbApp(tk.Tk):
                         wfd_retry_at = now + WFD_RETRY_DELAYS[min(wfd_fails, len(WFD_RETRY_DELAYS) - 1)]
                     if now >= wfd_retry_at:
                         try:
+                            fixed = enable_wfd_adapters()
+                            if fixed:
+                                self._on_wfd_event({"type": "ADAPTERS_ENABLED", "count": fixed})
                             try:
                                 info = host.start()
                             except RuntimeError:
@@ -920,7 +923,10 @@ class DirectAdbApp(tk.Tk):
                                 if self._worker_stop.is_set() or not release_stuck_group():
                                     raise
                                 self._on_wfd_event({"type": "STUCK_GROUP_RELEASED"})
-                                info = host.start()
+                                try:
+                                    info = host.start()
+                                finally:
+                                    enable_wfd_adapters()
                             if self._worker_stop.is_set():
                                 host.stop()
                                 break
